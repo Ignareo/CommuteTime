@@ -14,14 +14,14 @@
 
 ## 阶段 2：速度制式修正（P0-2/P0-3/P0-5）
 
-- [ ] 新增 `TP_SPECIAL_CLASS` + `tpSpeedClassFor(cityKey, name, type)`
-- [ ] 首批条目：金山铁路 REGIONAL；香港机场快线 REGIONAL；香港轻铁、大连 201/202、长春 G54/G55、北京西郊线 LIGHTRAIL
-- [ ] `buildRoutes`、逐线学习、`tpRailName` 调用点统一改用 `tpSpeedClassFor`
-- [ ] `MAGLEV.range` 改 `[25,300]`；新增长沙磁浮 60、北京 S1 35 的名称先验
-- [ ] `BUS.range` 上限改 70
-- [ ] 新增 `FERRY` 制式（range 3–40、prior 10、wait 900、hop/dwell 0）并接入名称判定
-- [ ] 合成单测：8 条专名线路制式、磁浮 57/30 不被拒、机场大巴 60、轮渡薄样本
-- [ ] 提交：`fix: 修正特殊线路速度制式与磁浮/公交/轮渡速度范围`
+- [x] 新增 `TP_SPECIAL_CLASS` + `tpSpeedClassFor(cityKey, name, type)`
+- [x] 首批条目：金山铁路 REGIONAL；香港机场快线 REGIONAL；香港轻铁、大连 201/202、长春 G54/G55、北京西郊线 LIGHTRAIL
+- [x] `buildRoutes`、逐线学习、`tpRailName` 调用点统一改用 `tpSpeedClassFor`
+- [x] `MAGLEV.range` 改 `[25,300]`；新增长沙磁浮 60、北京 S1 35 的名称先验
+- [x] `BUS.range` 上限改 70
+- [x] 新增 `FERRY` 制式（range 3–40、prior 10、wait 900、hop/dwell 0）并接入名称判定
+- [x] 合成单测：8 条专名线路制式、磁浮 57/30 不被拒、机场大巴 60、轮渡薄样本
+- [x] 提交：`fix: 修正特殊线路速度制式与磁浮/公交/轮渡速度范围`
 
 ## 阶段 3：支线里程（P0-4）
 

@@ -1370,10 +1370,40 @@ var TP_SPEED_VER = 5;                                     // 1=含候车, 2=固�
 var TP_SPEED_SPEC = {
     SUBWAY:    { range: [25, 120], raw: [12.5, 180], prior: 50,  wait: 150, waitMin: 60,  waitMax: 420, learnMin: 3000, hop: 45, dwell: 30 },
     REGIONAL:  { range: [35, 180], raw: [20, 220],   prior: 120, wait: 420, waitMin: 120, waitMax: 900, learnMin: 3000, hop: 50, dwell: 35 },
-    MAGLEV:    { range: [80, 300], raw: [40, 450],   prior: 220, wait: 420, waitMin: 120, waitMax: 900, learnMin: 3000, hop: 40, dwell: 25 },
+    // 长沙磁浮约 57km/h、北京 S1 约 30km/h：下限卡在 80 会把慢速磁浮的样本全部拒掉，
+    // 整条线退回 220 的上海磁浮先验，圈会大得离谱。
+    MAGLEV:    { range: [25, 300], raw: [15, 450],   prior: 220, wait: 420, waitMin: 120, waitMax: 900, learnMin: 3000, hop: 40, dwell: 25 },
     LIGHTRAIL: { range: [15, 45],  raw: [7.5, 60],   prior: 30,  wait: 180, waitMin: 60,  waitMax: 480, learnMin: 2000, hop: 30, dwell: 20 },
-    BUS:       { range: [4, 40],   raw: [2, 45],     prior: 18,  wait: 240, waitMin: 60,  waitMax: 480, learnMin: 3000, hop: 30, dwell: 20 }
+    // 机场大巴实测约 60km/h：上限 40 会把样本拒掉后退回 18，整条线被算慢。
+    BUS:       { range: [4, 70],   raw: [2, 80],     prior: 18,  wait: 240, waitMin: 60,  waitMax: 480, learnMin: 3000, hop: 30, dwell: 20 },
+    // 轮渡班次稀疏（候车约 15 分钟）、航速约 10km/h；按公交 240s 候车会把班次间隙
+    // 平摊掉，短途航线被显著算快。hop/dwell 为 0：没有站间停站与加减速。
+    FERRY:     { range: [3, 40],   raw: [1.5, 50],   prior: 10,  wait: 900, waitMin: 300, waitMax: 1800, learnMin: 500, hop: 0, dwell: 0 }
 };
+/* 专名表线路的制式覆盖：名字里没有「轻轨/有轨/磁浮」字样的轨道线会被默认成普通
+ * 地铁，金山铁路（约 80km/h）被低估、香港轻铁（约 30km/h）被高估都会直接扭曲圈。
+ * 键为「城市|规范名」，城市用 tpCityNorm 归一。 */
+var TP_SPECIAL_CLASS = {
+    '上海|金山铁路': 'REGIONAL',
+    '香港|机场快线': 'REGIONAL',
+    '香港|轻铁线': 'LIGHTRAIL',
+    '大连|201路': 'LIGHTRAIL',
+    '大连|202路': 'LIGHTRAIL',
+    '长春|G54路': 'LIGHTRAIL',
+    '长春|G55路': 'LIGHTRAIL',
+    '北京|西郊线': 'LIGHTRAIL'
+};
+/* 磁浮没有逐线样本时的名称先验：长沙磁浮约 60km/h、北京 S1 约 30km/h。
+ * 其它磁浮（上海）继续用 220。 */
+function tpSpeedPriorFor(cityKey, cls, name) {
+    var spec = TP_SPEED_SPEC[cls] || TP_SPEED_SPEC.SUBWAY;
+    if (cls === 'MAGLEV') {
+        var nm = tpStripTailParens(name);
+        if (/长沙磁浮/.test(nm)) return 60;
+        if (/^S1线?$/.test(nm) && /北京/.test(tpCityNorm(cityKey || ''))) return 35;
+    }
+    return spec.prior;
+}
 var TP_SPEED_FIT_STABILITY = 1.35;                        // 留一斜率相对中位数的最大偏离；超过视为回归不稳
 var TP_SPEED_SAMPLES_MAX = 16;                            // 每条线路保留的原始样本数上限
 // 导航复核：所有可能进圈的站都参与，估值大的先查（最容易被高估的就是最远那批）
@@ -1655,6 +1685,9 @@ function tpRailName(name, type) {
  * 线路名与 type 一起看：高德实际会返回「磁浮线 / 磁悬浮列车线路」，
  * 也有城市把磁浮命名为「机场线」，只看名字会漏掉。 */
 function tpSpeedClass(mode, name, type) {
+    /* 轮渡按公交站建图（高德类型也写轮渡/摆渡），但班次与航速与公交完全不同：
+     * 必须在 tpBusType 的「轮渡/摆渡 → BUS」之前识别出来。 */
+    if (/轮渡|渡船|水上巴士|客轮/.test(tpStripTailParens(name) + String(type || ''))) return 'FERRY';
     // 类型/名字已判定是公交时，即使名字里带「地铁X号线」也按公交速度
     if (tpBusType(type) || tpBusName(name)) return 'BUS';
     var label = tpStripTailParens(name) + String(type || '');
@@ -1665,10 +1698,23 @@ function tpSpeedClass(mode, name, type) {
     if (tpRegionalName(name, type)) return 'REGIONAL';
     return mode === 'BUS' ? 'BUS' : 'SUBWAY';
 }
+/* 制式判定的统一入口：先查「城市|规范名」覆盖表（专名线路），再走名称/类型规则。
+ * 建图、逐线学习、站点地址判轨都必须走这里，否则同一线路会在学习侧算普通地铁、
+ * 建图侧算专名制式，速度存了也查不到。 */
+function tpSpeedClassFor(cityKey, mode, name, type) {
+    if (!(tpBusType(type) || tpBusName(name))) {
+        var city = tpCityNorm(cityKey || '');
+        var nm = tpStripTailParens(name);
+        var cls = TP_SPECIAL_CLASS[city + '|' + nm] ||
+            TP_SPECIAL_CLASS[city + '|' + tpLineNorm(name)];
+        if (cls) return cls;
+    }
+    return tpSpeedClass(mode, name, type);
+}
 function tpSpeedKeyInfo(cityKey, mode, name, type) {
     var nm = tpLineNorm(name);
     if (!cityKey || !nm) return null;
-    var cls = tpSpeedClass(mode, name, type);
+    var cls = tpSpeedClassFor(cityKey, mode, name, type);
     return { key: cityKey + '|' + cls + '|' + nm, cls: cls };
 }
 function tpMedian(list) {
@@ -2964,7 +3010,11 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
          * 环线内外圈），否则「松江有轨电车2号线内圈」会被原样拿去 LineSearch，查不到
          * 还白占额度。只认制式判据（tpSpeedClass 非 BUS），避免「地铁接驳专线」这类
          * 公交名字被当成地铁加前缀。 */
-        var railLike = kind === 'metro' || tpSpeedClass('BUS', nm) !== 'BUS';
+        var railLike = kind === 'metro';
+        if (!railLike) {
+            var nmCls = tpSpeedClassFor(cityKey, 'BUS', nm);
+            railLike = nmCls !== 'BUS' && nmCls !== 'FERRY';
+        }
         if (railLike) {
             /* 先按专名线路表归一：站点地址里的「S3(资阳)线」「轨道交通浦江线」
              * 必须落回建圈时用的规范名，否则同一条线会以两个键重复加载。 */
@@ -3087,12 +3137,12 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             // 速度优先取导航反算的逐线运行速度（18 号线、11 号线、慢速公交都能覆盖），
             // 学不到才退回该制式先验；同一线路不同变体（上下行）共用同一条记录。
             var info = routeSpeedInfo(m, v.n, q, v.t);
-            var cls = info ? info.cls : tpSpeedClass(m, v.n, v.t);
+            var cls = info ? info.cls : tpSpeedClassFor(cityKey, m, v.n, v.t);
             var spec = TP_SPEED_SPEC[cls] || TP_SPEED_SPEC[m] || TP_SPEED_SPEC.SUBWAY;
             var learned = !!info;
             // 没学到逐线速度时，先用同城同制式的逐线中位速度（零请求），
-            // 仍没有足够样本才退回制式先验
-            var spd = info ? info.speed : (tpCitySpeedPrior(cityKey, cls) || spec.prior);
+            // 仍没有足够样本才退回制式先验（磁浮再按线路名区分长沙/北京）
+            var spd = info ? info.speed : (tpCitySpeedPrior(cityKey, cls) || tpSpeedPriorFor(cityKey, cls, v.n));
             var wait = info ? info.wait : spec.wait;
             // 每过一个站间区间加一次停站/加减速罚时：运行速度相同、站距越小旅速越低。
             // 终点站停站不计入乘客乘车时间，relaxRoutes 里每趟车再减一次 dwell。
