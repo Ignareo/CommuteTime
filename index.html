@@ -2702,6 +2702,16 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         if (!key) return;
         var n = nodes[key];
         if (!n || !kindAllowed(n.kind)) return;
+        /* 已经验证过的到站时刻必须当地板：模型比它快就是模型乐观，不能带着这个乐观值
+         * 继续往下游传播。复核过的站用「导航到站时刻」，只有方案内锚点的站用 navMid
+         * （确实在这个时刻经过这一站）。否则锚点只在自身圆盘生效、松弛时又按更快的模型
+         * 值重算：实测机场方案给出 55 分钟，模型仍按 46 分钟传播，海天三路被算成 54
+         * 分钟落进 60 分钟圈，圈面积反而比必须途经的机场大。
+         * 预跑（preRun）例外：它专门用来「不带锚点、不缩放」重算模型以反推偏差系数，
+         * 带上地板会让每个复核站的比值恒为 1，navBias 直接退化成 1。 */
+        var floorSec = preRun ? Infinity
+            : (navTrusted(n) ? navArriveSec(n) : (isFinite(n.navMid) ? n.navMid : Infinity));
+        if (isFinite(floorSec) && sec < floorSec) sec = floorSec;
         if (sec >= n.best) return;
         n.best = sec;
         n.via = via || '';
@@ -4491,6 +4501,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             // navMid 是方案里途经该站的下车时刻，直接导航偶尔给出更慢的一套，两者取更优。
             var trusted = navTrusted(n);
             var arr = arrivalOf(n);
+            // 同 touch 里的地板：第三轮补查/补线之后才学到的 navMid 没经过第二遍松弛
+            if (!trusted && isFinite(n.navMid) && arr < n.navMid) arr = n.navMid;
             if (!isFinite(arr) || arr > targetSec) return;
             // 到站即下车：剩余时间全部折成「从这里出发的步行半径」，不沿用高德的出站步行
             var remain = Math.max(0, targetSec - arr);
