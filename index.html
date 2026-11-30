@@ -1097,7 +1097,7 @@ function buildPreciseRing(center, mode, minutes, onProgress, onDone, ctrl) {
 var TRANSIT_PRECISE_VER = 'tp6';
 var TP_DETOUR = 1.3;                             // 步行绕行系数（直线 → 实际路径）
 var TP_PLATFORM = 60;                            // 换乘进出站/站台步行（秒）
-var TP_XFER_RADIUS = 400;                        // 站间步行换乘的最大直线距离（米）
+var TP_XFER_RADIUS = 600;                        // 站间步行换乘的最大直线距离（米）
 /* 站点线路表区域检索：一次 PlaceSearch 最多回 pageSize 条 POI，而空关键字 + 150500 的
  * 结果里八成是「X号口」「出入口」。实测 JS API 的 children=1 并不会把出入口聚合掉，
  * 但 keyword 设为「地铁站」只返回父站（人民广场(地铁站) 等），每条结果都带完整线路表。
@@ -2633,6 +2633,18 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     // 软地平线：多算 18%，让「模型判为略超时」的站也留下估值，边界复核才有对象可比
     var horizonSec = Math.round(Math.min(targetSec * TP_HORIZON_RATIO, targetSec + 20 * 60));
     var walkMs = currentWalkSpeed() / 3.6;
+    // 本圈自己的下车后步行上限（圈上快照），不能用全局值：恢复旧圈时输入框可能已改，
+    // 用全局会把几何按新值重算、标签却写着旧值。
+    var stationRadius = (ctrl && isFinite(Number(ctrl.stationWalkMax)) && Number(ctrl.stationWalkMax) > 0)
+        ? (clampStationRadius(ctrl.stationWalkMax) || TP_STATION_RADIUS_MAX)
+        : TP_STATION_RADIUS_MAX;
+    // 本圈的出发时刻（分钟）：钉住时刻优先，否则取当前时刻。首末班判断与导航请求用同一口径。
+    var departMin = (function () {
+        var hm = String(departPin || '').match(/^(\d{1,2}):(\d{2})/);
+        if (hm) return (+hm[1]) * 60 + (+hm[2]);
+        var d = new Date();
+        return d.getHours() * 60 + d.getMinutes();
+    })();
 
     var nodes = {}, byName = {}, grid = {};
     var routes = {}, queryState = {};
@@ -2728,6 +2740,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 calls: navCalls, hits: navHits, anchors: navAnchors, learnedLines: learnedLines,
                 speedRefresh: learnedRefresh,
                 calNames: navCalNames, calSkip: navCalSkip, midNames: navMidNames,
+                xferEdges: xferEdges,
                 pruned: navPruned, cal: navCal, refineGroups: navRefineGroups,
                 refineSkipped: navRefineSkipped, refineLineSkipped: navRefineLineSkipped,
                 hubRefined: navHubRefined, midRefined: navMidRefined, uncalRefined: navUncalRefined,
@@ -3195,6 +3208,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 id: q + '#' + list.length, name: v.n, type: v.t, mode: m, learned: learned, spd: spd,
                 hop: hopSec, dwell: dwellSec, wait: wait, waitLearned: !!(info && info.waitLearned),
                 speedClass: cls, speedN: info ? info.n : 0,
+                // 首末班：夜间圈不能把已停运的线路算成可达（LineSearch 已返回，零额外请求）
+                stime: v.stime || '', etime: v.etime || '',
                 keys: keys, pos: pos, cum: cum, path: path
             });
         }
@@ -3239,12 +3254,38 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         return node.sure === false ? maxNavScale : biasFor(node.kind);
     }
 
+    /* 首末班：etime/stime 是高德 LineSearch 返回的线路运营时刻（HH:mm 或 HHmm）。
+     * 出发时刻已过末班（或早于首班、模型又没计入等待）时整条线跳过，
+     * 否则夜间圈会把已停运线路画成可达。跨零点运营（first > last）按两段判断。 */
+    function tpClockMin(s) {
+        var t = String(s || '').trim();
+        var m = /^(\d{1,2}):(\d{2})/.exec(t) || /^(\d{3,4})$/.exec(t);
+        if (!m) return NaN;
+        if (m[0].indexOf(':') >= 0) return (+m[1]) * 60 + (+m[2]);
+        var v = +m[1];
+        return Math.floor(v / 100) * 60 + (v % 100);
+    }
+    function tpServiceOpen(rt) {
+        var first = tpClockMin(rt.stime), last = tpClockMin(rt.etime);
+        if (!isFinite(first) && !isFinite(last)) return true;   // 无时刻数据，不限制
+        // wait 是秒，departMin 是分钟：统一成分钟后比较
+        var waitMin = (Number(rt.wait) || 0) / 60;
+        if (isFinite(first) && isFinite(last) && first > last) {
+            // 跨零点运营：23:00–00:30 这类，出发落在两段任一段内即可
+            return departMin >= first - waitMin || departMin <= last + waitMin;
+        }
+        if (isFinite(first) && departMin + waitMin < first) return false;
+        if (isFinite(last) && departMin + waitMin > last) return false;
+        return true;
+    }
+
     function relaxRoutes(node, q, sec) {
         var list = routes[q] || [];
         // 接驳/候车按 accessScale；乘车时间优先用逐线修正因子
         var baseScale = accessScale(node);
         for (var r = 0; r < list.length; r++) {
             var rt = list[r];
+            if (!tpServiceOpen(rt)) continue;
             /* 乘车系数：有逐线因子就用它；没有时——该线速度已经由导航反算过（learned）
              * 就不再乘接驳系数，速度本身是校准过的，再乘 p60 等于把真实值又拉慢 50%
              * （实测 18 号线 26.9km/h × 1.5 ≈ 14km/h，60 分钟圈因此硬生生少 6 站）；
@@ -3280,7 +3321,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             if (list[i].node.key === node.key) continue;
             if (!kindAllowed(list[i].node.kind)) continue;
             var cost = sec + (tpWalkSec(list[i].dist, walkMs) + TP_PLATFORM) * scale;
-            if (cost < horizonSec) touch(list[i].node.key, cost, node.via, node.rideSec, node.sure, node.lineCount);
+            if (cost < horizonSec) { xferEdges++; touch(list[i].node.key, cost, node.via, node.rideSec, node.sure, node.lineCount); }
         }
     }
 
@@ -3407,6 +3448,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     // 补一次 LineSearch 写回沿线站点，第二遍松弛就能沿它传播（导航学到的速度也已缓存）。
     var navLineSeen = {}, navLineLoads = 0, navLinesDone = false, navExtraLoaded = [];
     var navExtraKeys = {}, navExtraChecked = false, navExtraCheckNames = [];
+    // 站间步行换乘成功松弛的次数（诊断用：TP_XFER_RADIUS 放大后核对是否误连）
+    var xferEdges = 0;
     // 第二遍松弛统一把各项耗时乘这个系数。不能在 finish() 里对最终 time 再乘一次：
     // 那时 best 已被导航锚点重新计算过，再乘会使「已锚定 + 又被系数收紧」双重修正，
     // 临界站（例如 18 号线御桥）会被无端推出圈。
@@ -4748,7 +4791,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 via: n.via || '', lineCount: n.lineCount || 0, sure: n.sure !== false,
                 navMid: n.navMid,
                 radius: Math.max(TP_STATION_RADIUS_MIN,
-                    Math.min(TP_STATION_RADIUS_MAX, remain * walkMs / TP_DETOUR))
+                    Math.min(stationRadius, remain * walkMs / TP_DETOUR))
             });
         });
         if (!stList.length) { terminate(false, '目标时长内没有可达的公交/地铁站点'); return; }
@@ -5639,7 +5682,7 @@ function sigIsStale(sig) { return !!sig && sig.indexOf('|wd0830|') >= 0; }
 
 /* departTag = tpDepartTag(桶, 钉住时刻)：钉住时带 @HH:mm，夜间「现在出发」带 @hHH，
  * 其余保持裸桶以兼容旧缓存。 */
-function circleSig(companyId, mode, minutes, preciseFlag, dataMode, departTag) {
+function circleSig(companyId, mode, minutes, preciseFlag, dataMode, departTag, stationWalkMax) {
     var comp = companies[companyId];
     if (!comp || !comp.lnglat) return null;
     var parts = [mode, minutes, comp.lnglat.lng.toFixed(6), comp.lnglat.lat.toFixed(6)];
@@ -5652,8 +5695,10 @@ function circleSig(companyId, mode, minutes, preciseFlag, dataMode, departTag) {
         // v3 及更早的存档/方案包/分享链接仍能命中几何缓存。
         // 逐线速度指纹也进签名：学到新线路/运营图调整后，旧几何必须失效。
         // 钉住时刻也在签名里（如 wd-am@08:17）：08:17 与 08:00 的班次不同，共用几何等于抹平精度。
+        // 下车后步行上限用圈自己的快照（不是全局值）：恢复旧圈时输入框可能已经改了。
         parts.push('precise', TRANSIT_PRECISE_VER, departTag || tpDepartBucket(), currentWalkSpeed(),
-            TP_STATION_RADIUS_MAX, tpSpeedSig(comp.city || cityName), tpAlgoSig());
+            clampStationRadius(stationWalkMax) || TP_STATION_RADIUS_MAX,
+            tpSpeedSig(comp.city || cityName), tpAlgoSig());
     }
     return parts.join('|');
 }
@@ -5844,7 +5889,7 @@ function onRefreshSelected() {
         // 当前签名（不用 old.geomSig）：删缓存后重建才会真正重算。时段桶必须用圈自己的，
         // 否则「下午刷新早高峰圈」会按下午的桶查缓存，删错键、还可能命中旧几何跳过重算。
         var curSig = circleSig(old.companyId, old.mode, old.minutes, !!old.precise, old.dataMode,
-            tpDepartTag(old.departBucket, old.departPin));
+            tpDepartTag(old.departBucket, old.departPin), old.stationWalkMax);
         if (curSig && geomCache[curSig]) { delete geomCache[curSig]; persistGeomCache(); }
         var spec = { companyId: old.companyId, mode: old.mode, color: old.color, precise: old.precise, dataMode: old.dataMode };
         var wasVisible = old.visible !== false;
@@ -5900,7 +5945,7 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
     var savedSig = (opts && opts.geomSig) || '';
     if (sigIsStale(savedSig)) savedSig = '';
     var geomSig = savedSig || circleSig(companyId, mode, minutes, precise, dataMode,
-        tpDepartTag(departBucket, departPin));
+        tpDepartTag(departBucket, departPin), stationWalkMax);
     var circle = {
         id: ++circleSeq,
         companyId: companyId,
@@ -6032,7 +6077,7 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
     } else if (dataMode === 'precise') {
         // 实时线网圈：现查站点/线路并逐站松弛，再做一轮边界导航复核，约 40~90 秒，独占进度条与按钮
         // departBucket/departPin 传进建圈流程：导航复核要钉出发时刻，缓存键也要用圈自己的桶
-        var tCtrl = { aborted: false, departBucket: departBucket, departPin: departPin };
+        var tCtrl = { aborted: false, departBucket: departBucket, departPin: departPin, stationWalkMax: circle.stationWalkMax };
         var tFinished = false;
         function onTransitDone(polys, cancelled, errMsg, stats) {
             if (tFinished) return;
@@ -8578,7 +8623,7 @@ function applyState(state, merge) {
         circles.forEach(function (c) {
             var sk0 = sigIsStale(c.geomSig) ? '' : (c.geomSig || '');
             existingSigs[sk0 || circleSig(c.companyId, c.mode, c.minutes, !!c.precise, c.dataMode,
-                tpDepartTag(c.departBucket, c.departPin))] = true;
+                tpDepartTag(c.departBucket, c.departPin), c.stationWalkMax)] = true;
         });
     }
     var savedCircles = state.circles || [];
@@ -8595,7 +8640,7 @@ function applyState(state, merge) {
         // 旧存档没有 geomSig 才退回当前签名（一次性 miss，重建后会写入 state）。
         var sig = sigIsStale(c.geomSig) ? '' : (c.geomSig || '');
         sig = sig || circleSig(cid, c.mode, c.minutes, preciseFlag, dataMode,
-            tpDepartTag(c.departBucket, c.departPin));
+            tpDepartTag(c.departBucket, c.departPin), c.stationWalkMax);
         if (merge) {
             if (existingSigs[sig]) { res.skipped++; return; }
             existingSigs[sig] = true;
@@ -8696,7 +8741,7 @@ function collectGeomForExport(state) {
         if (!companies[c.companyId]) return;
         var k0 = sigIsStale(c.geomSig) ? '' : (c.geomSig || '');
         var storedKey = k0 || circleSig(c.companyId, c.mode, c.minutes, !!c.precise, c.dataMode,
-            tpDepartTag(c.departBucket, c.departPin));
+            tpDepartTag(c.departBucket, c.departPin), c.stationWalkMax);
         var e = geomCache[storedKey];
         if (!e || !e.g) return;
         out[storedKey] = { t: e.t, g: e.g };

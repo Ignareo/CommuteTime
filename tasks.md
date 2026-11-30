@@ -43,12 +43,12 @@
 
 ## 阶段 5：夜间与换乘（P1-6～P1-9）
 
-- [ ] 验证 `buildTransitPreciseRing`/`finish()` 是否使用全局步行半径；确认后改为 `circle.stationWalkMax`
-- [ ] `buildRoutes` 保存 `stime/etime`；`relaxRoutes` 按圈出发时刻跳过已过末班的线路
-- [ ] `want='metro'` 响应只有混乘时只记 `rejectedKind`，不写 12h 负缓存
-- [ ] `TP_XFER_RADIUS` 400→600，`__tpDebug` 记录换乘边数量
-- [ ] 合成单测：夜间末班、纯混乘响应、长通道换乘
-- [ ] 提交：`fix: 夜间按首末班限制线路，补齐长通道换乘`
+- [x] 验证 `buildTransitPreciseRing`/`finish()` 是否使用全局步行半径；确认后改为 `circle.stationWalkMax`
+- [x] `buildRoutes` 保存 `stime/etime`；`relaxRoutes` 按圈出发时刻跳过已过末班的线路
+- [x] `want='metro'` 响应只有混乘时只记 `rejectedKind`，不写 12h 负缓存
+- [x] `TP_XFER_RADIUS` 400→600，`__tpDebug` 记录换乘边数量
+- [x] 合成单测：夜间末班、纯混乘响应、长通道换乘
+- [x] 提交：`fix: 夜间按首末班限制线路，补齐长通道换乘`
 
 ## 阶段 6：P2 验证与报告
 
