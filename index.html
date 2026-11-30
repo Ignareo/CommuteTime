@@ -1014,10 +1014,17 @@ var TP_SPEED = { SUBWAY: 35, BUS: 12 };
 /* 非编号轨道线无法按编号枚举，站点地址也不一定覆盖（浦江线只在 8 号线终点沈杜公路
  * 换乘，区域检索未必撒到那里）。按城市列出已知专名线路，每圈补查一次；命中 30 天
  * 线路缓存后不耗额度。未收录城市/线路不受影响。
- * 市域机场线（上海轨道交通市域线机场联络线）的 LineSearch 名称是「市域机场线」；
+ * 市域机场线（上海轨道交通市域线机场联络线）在站点地址与导航里写作「市域机场线」，
+ * 但 LineSearch 只认短名「机场线」（用全名查返回 no_data），实际请求串走
+ * TP_LINE_QUERY_ALIAS，缓存键与线路键仍用规范名；
  * 未开通的嘉闵线等不要提前收录——查不到会每圈白花一次请求，开通后车站地址/导航里
  * 的「市域」前缀会被通用识别。 */
 var TP_NAMED_LINES = { '上海': ['浦江线', '市域机场线'] };
+/* 高德 LineSearch 只认短名「机场线」：查「市域机场线」「机场联络线」「市域机场」
+ * 全部返回 no_data，查「机场线」才给出「市域机场线(虹桥2号航站楼--浦东1号2号航站楼)」
+ * 等变体（含 7 个站序与折线）。别名只替换实际请求串，缓存键/线路键仍用规范名，
+ * 站点 address 与导航里的「市域机场线」才能落到同一条线上。 */
+var TP_LINE_QUERY_ALIAS = { '市域机场线': '机场线', '机场联络线': '机场线' };
 /* 逐线速度学习：Transfer 单线 segment 的 `sg.time` **含等这一班车的候车**——
  * 实测同一段陆家浜路→杨高中路（9号线 7.42km）在 08:00/08:06/18:00 分别是
  * 1020/900/870 秒；差的那 150 秒就是候车。候车是**加性固定开销**（t = d/v + W），
@@ -2480,6 +2487,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             // 只剥「名字后面的括号」，别把本身就以括号开头的片段整个吃掉
             nm = nm.replace(/^(.+?)[（(].*$/, '$1');
             if (!nm) return '';
+            // 市域机场线/机场联络线是同一制式线路，统一成站点 address 的写法
+            if (tpLineNorm(nm) === '市域机场线') return '市域机场线';
             if (/^(地铁|轨道交通|轨道)/.test(nm)) return nm;
             return /\d+号线/.test(nm) ? '地铁' + nm : nm;
         }
@@ -2513,8 +2522,12 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         if (!AMap.LineSearch || !searchCity) { cb(null, 'error'); return; }
         amapRequest('线路查询', {
             run: function (c2) {
-                var ls = new AMap.LineSearch({ city: searchCity, extensions: 'all', pageSize: 20, pageIndex: 1 });
-                ls.search(q, c2);
+                var ls = new AMap.LineSearch({
+                    city: searchCity, extensions: 'all',
+                    // 别名查询（机场线）会带回几十条同词公交，放宽到 50 条保证目标线在首页
+                    pageSize: TP_LINE_QUERY_ALIAS[q] ? TP_AREA_PAGE : 20, pageIndex: 1
+                });
+                ls.search(TP_LINE_QUERY_ALIAS[q] || q, c2);
             },
             isSuccess: function (s, r) { return s === 'complete' && !!(r && r.lineInfo && r.lineInfo.length); },
             onDone: function (st, result) {
@@ -2540,6 +2553,12 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 if (!out.length) { cb(null, 'empty'); return; }
                 var f = tpFilterLineVariants(cityKey, q, out, gap, true);
                 noteRejected(f);
+                /* 别名查询会带回同名片段的一堆公交线（机场四线/七线/八线…），只保留
+                 * 规范名对应的轨道线；市域机场线后通段这类 status 非运营的变体已先被过滤。 */
+                if (TP_LINE_QUERY_ALIAS[q]) {
+                    var wantNorm = tpLineNorm(q);
+                    f.list = f.list.filter(function (v) { return tpLineNorm(v.n) === wantNorm; });
+                }
                 // 全被拒时不写空缓存：弱证据可能误判「只是缺时刻数据」的真实线路
                 if (!f.list.length) { cb(null, 'filtered'); return; }
                 tpLineCache.set(ck, f.list);
@@ -4836,7 +4855,7 @@ function tpAlgoSig() {
         String(tpRailName) + '|' + String(tpRegionalName) + '|' + String(tpSpeedClass) + '|' +
         String(poiKind) + '|' + String(poiLineNames) + '|' + String(poiAddressText) + '|' +
         String(groupStationPois) + '|' + String(stationGroupKey) + '|' + String(stationDisplayName) + '|' +
-        JSON.stringify(TP_NAMED_LINES) + '|' +
+        JSON.stringify(TP_NAMED_LINES) + '|' + JSON.stringify(TP_LINE_QUERY_ALIAS) + '|' +
         String(tpFilterLineVariants) + '|' + String(tpUcKey) + '|' + String(tpUcPhaseBlocked) + '|' +
         JSON.stringify(TP_SPEED_SPEC) + '|' + TP_SPEED_VER + '|' +
         TP_NAV_CAP_MAX + '|' + TP_NAV_REFINE_CAP + '|' + TP_NAV_CAL_MAX + '|' +
