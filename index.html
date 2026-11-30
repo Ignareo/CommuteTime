@@ -791,6 +791,7 @@ function apiRetryInFlight() {
 function amapRequest(label, opts) {
     var statusRetries = 0;   // 业务限流错误的重试次数
     var throwRetries = 0;    // run() 同步抛异常的重试次数
+    var timeoutRetries = 0;  // 15s 无回调的自动重试次数（只重试 1 次）
     var reqDone = false;     // 最终结果已经交给调用方
     var queueTimer = null;   // 限流/退避等待：这段时间没有在途回调，但逻辑请求仍未结束
     var live = null;         // 当前真正在途的一次 attempt
@@ -826,8 +827,17 @@ function amapRequest(label, opts) {
                 done(status, result);
             }
             /* JSAPI 在每日配额耗尽或网络中断时可能永远不回调：没有兜底会把整个建圈
-             * 卡在「检索站点线路 39/1100」，用户只能取消。15s 视为失败交给调用方处理。 */
-            timer = setTimeout(function () { once('error', { info: 'TIMEOUT' }); }, 15000);
+             * 卡在「检索站点线路 39/1100」，用户只能取消。15s 视为失败，但先自动
+             * 重发一次同一个逻辑请求——单次抖动就让整条线路整轮 failed 太浪费；
+             * 第二次仍无回调才交给调用方处理。 */
+            timer = setTimeout(function () {
+                if (timeoutRetries < 1 && attempt.cancel()) {
+                    timeoutRetries++;
+                    issue(0);
+                    return;
+                }
+                once('error', { info: 'TIMEOUT' });
+            }, 15000);
             attempt = {
                 cancel: function () {
                     if (settled) return false;
@@ -1641,10 +1651,20 @@ var tpSpeedDirty = tpSpeedDropped > 0;
  * 的写法不同（「地铁18号线」vs「18号线」），不归一就永远学不到同一行。
  * 「磁浮线」保留「磁浮」，否则会被归一成只剩一个「线」字；「磁悬浮线」统一成
  * 「磁浮线」，保证 Transfer 与 LineSearch 的写法能落到同一键。 */
-function tpLineNorm(name) {
-    var nm = String(name || '').replace(/\s+/g, '')
+function tpLineNorm(name, cityKey) {
+    var raw = String(name || '');
+    /* 有城市时先查专名表：S3(资阳)线 / 资阳线 / S3资阳线 必须落到同一个速度键，
+     * 否则同一条线会按多种写法各存一份样本。没有城市不能查表——S1线 在各城含义不同。 */
+    if (cityKey) {
+        var se = tpSpecialEntry(cityKey, raw);
+        if (se) return se.n;
+    }
+    var nm = raw.replace(/\s+/g, '')
         .replace(/^(地铁|轨道交通)/, '')
         .replace(/^磁悬浮(?=线)/, '磁浮')
+        /* 支线是独立运营的线路，不能和主线共用一份速度：括号里是「支线」时保留后缀。
+         * 专名表命中时上面已经返回规范名（有轨电车蓉2号线支线），这里兜底非表内写法。 */
+        .replace(/[（(](支线[一二三四五六七八九十\d]*)[）)]\s*$/, '#$1')
         .replace(/[（(].*$/, '');
     /* 市域机场线 = 机场联络线，高德 LineSearch 与 Transfer 可能各用一种写法；
      * 不统一会让导航学到的速度落不到建图用的键上。 */
@@ -1706,13 +1726,13 @@ function tpSpeedClassFor(cityKey, mode, name, type) {
         var city = tpCityNorm(cityKey || '');
         var nm = tpStripTailParens(name);
         var cls = TP_SPECIAL_CLASS[city + '|' + nm] ||
-            TP_SPECIAL_CLASS[city + '|' + tpLineNorm(name)];
+            TP_SPECIAL_CLASS[city + '|' + tpLineNorm(name, cityKey)];
         if (cls) return cls;
     }
     return tpSpeedClass(mode, name, type);
 }
 function tpSpeedKeyInfo(cityKey, mode, name, type) {
-    var nm = tpLineNorm(name);
+    var nm = tpLineNorm(name, cityKey);
     if (!cityKey || !nm) return null;
     var cls = tpSpeedClassFor(cityKey, mode, name, type);
     return { key: cityKey + '|' + cls + '|' + nm, cls: cls };
@@ -2160,9 +2180,13 @@ function tpApplyLeaveAt(inst, pin, bucket) {
 /* tag 由调用方传入（见 tpDepartTag）：圈把时段快照在 departBucket/departPin 上，
  * 导航缓存键必须用它，否则「选中早高峰、下午建圈」会按下午的桶写缓存，上午的样本复用不上。 */
 function tpNavKey(cityKey, origin, node, tag) {
-    return String(cityKey || '') + '|' + (tag || tpDepartBucket()) + '|' +
+    /* 同名公交站可能相距两三百米（人民广场一带有多个），只按站名会在这两个站之间
+     * 复用同一份导航结果。坐标量化到 3 位小数（约 100m 网格）参与键；v2 前缀让
+     * 不含坐标的旧缓存自然失效，避免继续复用错误的同名站结果。 */
+    return 'v2|' + String(cityKey || '') + '|' + (tag || tpDepartBucket()) + '|' +
         origin[0].toFixed(3) + ',' + origin[1].toFixed(3) + '|' +
-        node.kind + '|' + node.name;
+        node.kind + '|' + Number(node.lng).toFixed(3) + ',' + Number(node.lat).toFixed(3) + '|' +
+        node.name;
 }
 /* 出发时段选择器：③（实时圈的数据源行）与 ④（批量算通勤）两处入口共用同一状态，
  * 任一处改动都同步另一处。只影响新建/刷新的圈与之后发起的批量通勤，
@@ -3008,8 +3032,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         /* 电车/轻轨/磁浮被高德归在公交站（150700），address 里写的是轨道线路名；
          * 这类名字即使来自公交站也要按轨道线归一（专名表 → 剥方向/分期括号 → 剥
          * 环线内外圈），否则「松江有轨电车2号线内圈」会被原样拿去 LineSearch，查不到
-         * 还白占额度。只认制式判据（tpSpeedClass 非 BUS），避免「地铁接驳专线」这类
-         * 公交名字被当成地铁加前缀。 */
+         * 还白占额度。只认制式判据（tpSpeedClassFor 非 BUS/FERRY），避免「地铁接驳专线」
+         * 这类公交名字被当成地铁加前缀。 */
         var railLike = kind === 'metro';
         if (!railLike) {
             var nmCls = tpSpeedClassFor(cityKey, 'BUS', nm);
@@ -3027,7 +3051,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             se = tpSpecialEntry(cityKey, nm);
             if (se) return se.n;
             // 市域机场线/机场联络线是同一制式线路，统一成站点 address 的写法
-            if (tpLineNorm(nm) === '市域机场线') return '市域机场线';
+            if (tpLineNorm(nm, cityKey) === '市域机场线') return '市域机场线';
             if (/^(地铁|轨道交通|轨道)/.test(nm)) return nm;
             // 环线运营名带「内圈/外圈」（松江有轨电车2号线内圈）不是查询串
             nm = nm.replace(/(内圈|外圈)$/, '');
@@ -3931,7 +3955,9 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     function applyNavCache() {
         Object.keys(nodes).forEach(function (k) {
             var n = nodes[k];
-            if (!kindAllowed(n.kind) || n.navSec || !isFinite(n.best) || n.best > horizonSec) return;
+            /* 模型估值超目标的站也要回放缓存：导航已证明可达时（模型偏悲观，或该线
+             * 模型压根没接上），跳过它就等于让缓存锚点失效、圈被画小。回放零请求。 */
+            if (!kindAllowed(n.kind) || n.navSec || !isFinite(n.best)) return;
             takeNavHit(tpNavGet(tpNavKey(cityKey, origin, n, departTag)), n);
         });
     }
@@ -7060,10 +7086,13 @@ function normalizeLineStops(via) {
 
 // bus stop 的 address 是「167路;18路…」，地铁站是「1号线;2号线」；只保留像线路名的片段
 function looksLikeLineName(s) {
-    if (!s || s.length > 20) return false;
-    if (/[市区县镇街道号]$/.test(s)) return false;
-    if (/在建|规划|拟建|暂缓/.test(s)) return false;   // 站点 address 里会混入「(在建)19号线」
-    return /路|线/.test(s);
+    /* 先剥方向后缀再判长度：公交 address 常带「(中山公园地铁站--金汇南路吴中路)」，
+     * 整串超过 20 字会被直接丢掉，857路/陆家嘴金融城4路这类线路因此整条漏检。 */
+    var t = tpStripTailParens(String(s || '').trim());
+    if (!t || t.length > 40) return false;
+    if (/[市区县镇街道号]$/.test(t)) return false;
+    if (/在建|规划|拟建|暂缓/.test(t)) return false;   // 站点 address 里会混入「(在建)19号线」
+    return /路|线/.test(t);
 }
 
 /* ---------- 在建/规划线路过滤 ----------

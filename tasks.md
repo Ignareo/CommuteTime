@@ -32,14 +32,14 @@
 
 ## 阶段 4：缓存与请求健壮性（P1-1～P1-5）
 
-- [ ] `tpLineNorm` 先查专名表规范名；「支线」保留独立后缀
-- [ ] 专名表 name/query/alias 归一一致性批量断言
-- [ ] `looksLikeLineName` 先去方向后缀再判长度，上限 40
-- [ ] `tpNavKey` 增加 100m 坐标网格 + `v2|` 前缀
-- [ ] `applyNavCache` 仅 `!isFinite(n.best)` 跳过，其余回放缓存锚点
-- [ ] `amapRequest` 超时自动重试 1 次，`queryState='failed'` 只在最终失败置位
-- [ ] 合成单测：lineNorm、长线名、同名站 key、缓存锚点、超时重试
-- [ ] 提交：`fix: 修正线路名归一、导航缓存键与超时失败处理`
+- [x] `tpLineNorm` 先查专名表规范名；「支线」保留独立后缀
+- [x] 专名表 name/query/alias 归一一致性批量断言
+- [x] `looksLikeLineName` 先去方向后缀再判长度，上限 40
+- [x] `tpNavKey` 增加 100m 坐标网格 + `v2|` 前缀
+- [x] `applyNavCache` 仅 `!isFinite(n.best)` 跳过，其余回放缓存锚点
+- [x] `amapRequest` 超时自动重试 1 次，`queryState='failed'` 只在最终失败置位
+- [x] 合成单测：lineNorm、长线名、同名站 key、缓存锚点、超时重试
+- [x] 提交：`fix: 修正线路名归一、导航缓存键与超时失败处理`
 
 ## 阶段 5：夜间与换乘（P1-6～P1-9）
 
