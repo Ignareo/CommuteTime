@@ -1040,13 +1040,15 @@ function tpCityNorm(city) {
 /* 专名线路名归一：只用于「站点地址 / 线路表 / 输入框」互认，不参与速度键，所以
  * 可以比 tpLineNorm 更宽松——去掉任意位置的「地铁/轨道交通」（佛山地铁2号线 ↔
  * 佛山2号线）、方向后缀（(莘庄--富锦路)）与分期段（(二期)），其余括号只当写法差异：
- * S3(资阳)线 ↔ S3资阳线、有轨电车蓉2号线(支线) ↔ …支线。 */
+ * S3(资阳)线 ↔ S3资阳线、有轨电车蓉2号线(支线) ↔ …支线。
+ * 环线运营名带「内圈/外圈」（松江有轨电车2号线内圈），并回主线避免重复加载。 */
 function tpNameLoose(name) {
     return String(name || '').replace(/\s+/g, '')
         .replace(/地铁|轨道交通/g, '')
         .replace(/[（(][^（）()]*(?:--|—|～|~|至)[^（）()]*[）)]/g, '')
         .replace(/[（(](?:一期|二期|三期|四期|五期|[^（）()]*段)[）)]/g, '')
-        .replace(/[（）()]/g, '');
+        .replace(/[（）()]/g, '')
+        .replace(/(内圈|外圈)$/, '');
 }
 /* 去掉结尾的括号组（支持嵌套）：「18号线(莘庄--富锦路)」
  * 「地铁3号线(成都医学院(新都校区)--双流西站)」都要剥掉；
@@ -2706,9 +2708,13 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     function lineQuery(kind, name) {
         var nm = String(name || '').replace(/\s+/g, '');
         if (!nm) return '';
-        /* 编号线（1号线）要加「地铁」前缀；浦江线/磁浮线这类专名线路加前缀反而
-         * 查不到，原样查询。已带「地铁/轨道交通」前缀的保持不变。 */
-        if (kind === 'metro') {
+        /* 电车/轻轨/磁浮被高德归在公交站（150700），address 里写的是轨道线路名；
+         * 这类名字即使来自公交站也要按轨道线归一（专名表 → 剥方向/分期括号 → 剥
+         * 环线内外圈），否则「松江有轨电车2号线内圈」会被原样拿去 LineSearch，查不到
+         * 还白占额度。只认制式判据（tpSpeedClass 非 BUS），避免「地铁接驳专线」这类
+         * 公交名字被当成地铁加前缀。 */
+        var railLike = kind === 'metro' || tpSpeedClass('BUS', nm) !== 'BUS';
+        if (railLike) {
             /* 先按专名线路表归一：站点地址里的「S3(资阳)线」「轨道交通浦江线」
              * 必须落回建圈时用的规范名，否则同一条线会以两个键重复加载。 */
             var se = tpSpecialEntry(cityKey, nm);
@@ -2722,6 +2728,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             // 市域机场线/机场联络线是同一制式线路，统一成站点 address 的写法
             if (tpLineNorm(nm) === '市域机场线') return '市域机场线';
             if (/^(地铁|轨道交通|轨道)/.test(nm)) return nm;
+            // 环线运营名带「内圈/外圈」（松江有轨电车2号线内圈）不是查询串
+            nm = nm.replace(/(内圈|外圈)$/, '');
             // 有轨电车/云巴/空轨等名字里也有「N号线」，但它们不是地铁，别加地铁前缀
             return (/\d+号线/.test(nm) && !tpRailName(nm)) ? '地铁' + nm : nm;
         }
@@ -5109,7 +5117,7 @@ function tpAlgoSig() {
     if (_tpAlgoSig !== null) return _tpAlgoSig;
     var src = String(buildTransitPreciseRing) + '|' + String(tpMakeHeap) + '|' +
         String(tpSpeedFit) + '|' + String(tpSpeedWaitFor) + '|' + String(tpLineSpeedInfo) + '|' +
-        String(tpSpeedInfoFromEntry) + '|' + String(tpLineNorm) + '|' +
+        String(tpSpeedInfoFromEntry) + '|' + String(tpLineNorm) + '|' + String(tpNameLoose) + '|' +
         String(tpRailName) + '|' + String(tpRegionalName) + '|' + String(tpSpeedClass) + '|' +
         String(poiKind) + '|' + String(poiLineNames) + '|' + String(poiAddressText) + '|' +
         String(groupStationPois) + '|' + String(stationGroupKey) + '|' + String(stationDisplayName) + '|' +

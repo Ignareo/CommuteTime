@@ -95,6 +95,40 @@ LINE_OVERRIDES = {
     '杭州|绍兴2号线': {'skip': True},
 }
 
+# metroman 线路目录没收录、但高德有运营站序的线路，按城市手工补上。
+# 上海松江有轨电车（1 号线 23 站、2 号线内外圈各 37 站，status=1 运营中）不在
+# metroman 的上海页里；不补的话它既进不了编号缺口补查（地铁1/2号线是别条线），
+# 也不会出现在站点 address 里，松江的实时圈永远用不上。
+# 其余城市同理：高德把电车站归在公交站（150700），地铁圈的首轮站点检索只查
+# 150500，纯地铁圈看不到这些站；只有专名表能让它在 SUBWAY 圈里也被补查。
+# 线路名以「高德 LineSearch 能命中的写法」为准（苏州不带「苏州」前缀，大连/长春
+# 站点地址只写线路号），逐一实测过 status=1；停运/查不到的不列（沈阳浑南 1 号线
+# status=0、2/3 号线 LineSearch 无数据，佛山高明有轨 status=0，列进来只会每圈
+# 白花一次查询再被过滤）。
+EXTRA_LINES = [
+    {'city': '上海', 'name': '松江有轨电车1号线'},
+    {'city': '上海', 'name': '松江有轨电车2号线'},
+    # 苏州高新区有轨电车：查询与站点地址都写「有轨电车N号线」
+    {'city': '苏州', 'name': '有轨电车1号线'},
+    {'city': '苏州', 'name': '有轨电车2号线主线'},
+    {'city': '苏州', 'name': '有轨电车2号线支线'},
+    # 大连老式有轨：站牌只写 201路/202路，LineSearch 返回 type=有轨电车
+    {'city': '大连', 'name': '201路'},
+    {'city': '大连', 'name': '202路'},
+    # 长春：G54/G55，返回名也是 G54路/G55路
+    {'city': '长春', 'name': 'G54路'},
+    {'city': '长春', 'name': 'G55路'},
+    {'city': '淮安', 'name': '有轨电车1号线'},
+    {'city': '青岛', 'name': '有轨电车示范线'},
+    {'city': '武汉', 'name': '光谷有轨电车L1路'},
+    {'city': '武汉', 'name': '光谷有轨电车L2路'},
+    # 沈阳浑南：仅 5 号线仍运营，1/2/3 号线 status=0
+    {'city': '沈阳', 'name': '浑南现代有轨电车5号线'},
+    # 香港轻铁：查「轻铁线」一次返回 751/615/614/505/610/507/615P/761P/614P/705/706
+    # 共 10 条运营线（type=有轨电车），查单条「轻铁751线」也能命中
+    {'city': '香港', 'name': '轻铁线'},
+]
+
 CITY_RE = re.compile(r'data-key="([^"]+)"(.{0,800}?)href="(/cities/[^"\s]+)"', re.S)
 LINE_RE = re.compile(r'<a aria-label="([^"]+)"(.{0,600}?)data-key="([^"]+)"', re.S)
 PLAIN_LINE_RE = re.compile(r'^(地铁|轨道交通)?\d+号线$')
@@ -205,6 +239,14 @@ def main():
                         continue
                     bucket.append(dict(entry))
                     stats['kept'] += 1
+
+    # metroman 未收录、但实测高德可查的线路
+    for e in EXTRA_LINES:
+        bucket = data.setdefault(e['city'], [])
+        if any(x['name'] == e['name'] for x in bucket):
+            continue
+        bucket.append({'name': e['name']})
+        stats['kept'] += 1
 
     out = {
         'version': 1,
