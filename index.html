@@ -138,7 +138,7 @@
         box-shadow: 0 4px 16px rgba(0,0,0,.14); padding: 8px 12px;
         font-size: 12px; color: #374151; max-width: 94%;
     }
-    #progBar .txt { white-space: nowrap; }
+    #progBar .txt { white-space: nowrap; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
     #progBar .track { width: 160px; height: 8px; background: #e5e7eb; border-radius: 4px; overflow: hidden; flex-shrink: 0; }
     #progBar .fill { display: block; height: 100%; width: 0%; background: #2563eb; transition: width .2s; }
     #progBar button { height: 24px; font-size: 12px; padding: 0 10px; margin: 0; flex-shrink: 0; }
@@ -379,7 +379,8 @@
 <div id="progBar">
     <span class="txt"></span>
     <span class="track"><span class="fill"></span></span>
-    <button type="button" class="ghost">取消</button>
+    <button type="button" class="ghost" id="progRetry" style="display:none">重试</button>
+    <button type="button" class="ghost" id="progCancel">取消</button>
 </div>
 
 <div id="keyModal" role="dialog" aria-modal="true" aria-labelledby="keyModalTitle">
@@ -601,28 +602,55 @@ function toast(msg, ms) {
 
 /* ============ 进度浮条：精确路网圈与批量通勤共用（两者各自有禁用态，不会并发） ============ */
 function progressBar() { return document.getElementById('progBar'); }
-function progressShow(text, onCancel) {
+/* 重试按钮只在「确实有未结束的高德请求」时出现：本地重算/生成几何阶段没有请求可重发，
+ * 显示一个点了只会报错的按钮没有意义。 */
+function refreshProgRetry() {
+    var bar = progressBar();
+    var btn = document.getElementById('progRetry');
+    if (!btn) return;
+    btn.style.display = (bar.style.display !== 'none' && bar._onRetry && API_LIVE_RETRY) ? '' : 'none';
+}
+function progressShow(text, onCancel, onRetry) {
     var bar = progressBar();
     bar._onCancel = onCancel || null;
+    bar._onRetry = onRetry || null;
+    bar._retrying = false;
     bar.querySelector('.fill').style.width = '0%';
     bar.querySelector('.txt').textContent = text;
-    bar.querySelector('button').style.display = onCancel ? '' : 'none';
+    document.getElementById('progCancel').style.display = onCancel ? '' : 'none';
     bar.style.display = 'flex';
+    refreshProgRetry();
 }
 function progressUpdate(done, total, text) {
     var bar = progressBar();
     var pct = total ? Math.round(done / total * 100) : 0;
     bar.querySelector('.fill').style.width = pct + '%';
     bar.querySelector('.txt').textContent = (text ? text + ' ' : '') + done + '/' + total + '（' + pct + '%）';
+    refreshProgRetry();
 }
 function progressHide() {
     var bar = progressBar();
     bar.style.display = 'none';
     bar._onCancel = null;
+    bar._onRetry = null;
+    bar._retrying = false;
+    refreshProgRetry();
 }
-document.querySelector('#progBar button').onclick = function () {
+document.getElementById('progCancel').onclick = function () {
     var bar = progressBar();
-    if (bar._onCancel) bar._onCancel();
+    var fn = bar._onCancel;
+    if (!fn) return;
+    bar._onCancel = null;
+    fn();
+};
+/* 重试：由具体任务决定语义（实时圈是「只重发当前在途的高德请求」，不重启流程）。
+ * 1.2 秒内只响应一次，避免连点重复重发。 */
+document.getElementById('progRetry').onclick = function () {
+    var bar = progressBar();
+    if (!bar._onRetry || bar._retrying) return;
+    bar._retrying = true;
+    setTimeout(function () { bar._retrying = false; }, 1200);
+    bar._onRetry();
 };
 
 /* 首屏引导条（关闭后写入 localStorage，不再显示） */
@@ -744,6 +772,17 @@ var API_QUOTA_OUT = /DAILY_QUERY_OVER_LIMIT|QUOTA_PLAN_RUN_OUT/i;
 var API_BAD_KEY = /INVALID_USER_KEY|INVALID_USER_SCODE|USER_KEY_PLAT_NOMATCH|SERVICE_NOT_AVAILABLE/i;
 var apiWarnToastAt = 0;
 
+/* 「重试」按钮用：记录当前仍未结束的逻辑请求（含限流/退避等待），可立即重发。
+ * 只重发、不推进调用方状态机——旧请求的回调（含 15s 超时）整批作废，
+ * 否则重试后旧回调以 error/empty 返回，会把线路查询标成 failed、把导航写进负缓存。 */
+var API_LIVE_RETRY = null;
+function apiRetryInFlight() {
+    var h = API_LIVE_RETRY;
+    if (!h) return false;
+    API_LIVE_RETRY = null;
+    return (typeof h.retry === 'function' ? h.retry() : h()) !== false;
+}
+
 // 统一封装一次高德异步调用：
 //   opts.run(cb)          发起调用，结果通过 cb(status, result) 回传
 //   opts.isSuccess(s, r)  判定业务成功（如 complete 且确有数据）
@@ -752,18 +791,54 @@ var apiWarnToastAt = 0;
 function amapRequest(label, opts) {
     var statusRetries = 0;   // 业务限流错误的重试次数
     var throwRetries = 0;    // run() 同步抛异常的重试次数
-    function issue() {
-        setTimeout(function () {
-            var settled = false, timer = null;
+    var reqDone = false;     // 最终结果已经交给调用方
+    var queueTimer = null;   // 限流/退避等待：这段时间没有在途回调，但逻辑请求仍未结束
+    var live = null;         // 当前真正在途的一次 attempt
+    function finishReq(state, result) {
+        if (reqDone) return;
+        reqDone = true;
+        if (API_LIVE_RETRY === reqHandle) API_LIVE_RETRY = null;
+        refreshProgRetry();
+        opts.onDone(state, result);
+    }
+    /* 重试按钮：作废在途 attempt 或退避计时器，立刻重发同一次逻辑请求。
+     * 调用方状态机不推进——旧回调（含 15s 超时）整批作废，进度与已查样本都保留。 */
+    function retryNow() {
+        if (reqDone) return false;
+        if (live) { live.cancel(); live = null; }
+        if (queueTimer) { clearTimeout(queueTimer); queueTimer = null; }
+        if (API_LIVE_RETRY !== reqHandle) API_LIVE_RETRY = reqHandle;
+        refreshProgRetry();
+        issue(0);
+        return true;
+    }
+    var reqHandle = { retry: retryNow };
+    function issue(delay) {
+        queueTimer = setTimeout(function () {
+            queueTimer = null;
+            if (reqDone) return;
+            var settled = false, timer = null, attempt = null;
             function once(status, result) {
-                if (settled) return;
+                if (settled || reqDone) return;
                 settled = true;
                 if (timer) clearTimeout(timer);
+                if (live === attempt) live = null;
                 done(status, result);
             }
             /* JSAPI 在每日配额耗尽或网络中断时可能永远不回调：没有兜底会把整个建圈
              * 卡在「检索站点线路 39/1100」，用户只能取消。15s 视为失败交给调用方处理。 */
             timer = setTimeout(function () { once('error', { info: 'TIMEOUT' }); }, 15000);
+            attempt = {
+                cancel: function () {
+                    if (settled) return false;
+                    settled = true;
+                    if (timer) clearTimeout(timer);
+                    timer = null;
+                    if (live === attempt) live = null;
+                    return true;
+                }
+            };
+            live = attempt;
             try {
                 opts.run(once);
             } catch (e) {
@@ -771,14 +846,16 @@ function amapRequest(label, opts) {
                 if (settled) return;
                 if (throwRetries < 2) {
                     throwRetries++;
-                    settled = true;
-                    if (timer) clearTimeout(timer);
-                    setTimeout(issue, 600);
+                    attempt.cancel();
+                    queueTimer = setTimeout(function () {
+                        queueTimer = null;
+                        if (!reqDone) issue(0);
+                    }, 600);
                     return;
                 }
                 once('error', { info: String(e && e.message || e) });
             }
-        }, apiThrottleWait());
+        }, typeof delay === 'number' ? delay : apiThrottleWait());
     }
     function warn(msg) {
         if (Date.now() - apiWarnToastAt < 8000) return;
@@ -786,18 +863,21 @@ function amapRequest(label, opts) {
         toast(label + '：' + msg, 6000);
     }
     function done(status, result) {
-        if (opts.isSuccess(status, result)) { opts.onDone('success', result); return; }
+        if (opts.isSuccess(status, result)) { finishReq('success', result); return; }
         // 失败时高德有时直接返回错误码字符串（如 CUQPS_HAS_EXCEEDED_THE_LIMIT），而非 info 字段
         var info = typeof result === 'string' ? result : String((result && (result.info || result.errorInfo)) || '');
         if (API_RETRYABLE.test(info) && statusRetries < API_RETRY_MAX) {
             statusRetries++;
-            setTimeout(issue, Math.min(400 * Math.pow(2, statusRetries), 8000));
+            // 退避期间保留 API_LIVE_RETRY：重试按钮能立刻打断退避、重发同一次请求
+            issue(Math.min(400 * Math.pow(2, statusRetries), 8000));
             return;
         }
         if (API_QUOTA_OUT.test(info)) warn('今日配额已用尽，请稍后重试');
         else if (API_BAD_KEY.test(info)) warn('密钥无效或服务未开通（需「Web端(JS API)」类型）');
-        opts.onDone((status === 'complete' || status === 'no_data') ? 'empty' : 'error', result);
+        finishReq((status === 'complete' || status === 'no_data') ? 'empty' : 'error', result);
     }
+    API_LIVE_RETRY = reqHandle;
+    refreshProgRetry();
     issue();
 }
 
@@ -2639,6 +2719,12 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         estMax = Math.max(estMax, calls + Math.min(300, Math.round(heap.size() * 0.06)) + 1, calls + 1);
         onProgress(calls, estMax, text || '探测公交走廊');
     }
+    /* 本地重算（不产生 API 请求）期间也刷新文案：否则进度条长时间停在
+     * 「补查导航线路 155/235」，看起来像卡死，用户点重试时又确实没有在途请求。 */
+    function stage(text) {
+        if (!onProgress) return;
+        onProgress(calls, Math.max(estMax, calls + 1), text);
+    }
 
     function gridIdx(lng, lat) {
         return Math.floor((lng - origin[0]) * kx / TP_XFER_RADIUS) + '|' +
@@ -3125,45 +3211,61 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
 
     function expand(node, sec) {
         // 圈类型不允许的站点不会有估值；这里判一次就够，不必每查一条线路重复判
-        if (!kindAllowed(node.kind)) { relaxWalk(node, sec); step(); return; }
+        if (!kindAllowed(node.kind)) { relaxWalk(node, sec); return true; }
         var names = Object.keys(node.lines);
         var i = 0;
+        /* 逐条线路推进必须是循环，不能 next() 递归：原先 step → expand → next → step
+         * 每展开一个站就叠一层，上海 60 分钟圈动辄上千站、大站又挂几十条公交线，
+         * 深栈会 RangeError（或在 SDK 回调里被吞掉），表现就是停在「重算模型」且没有在途请求。
+         * loadLineVariants 命中缓存时回调是同步的：只记 syncDone 交回本层循环；
+         * 真正异步的回调才从新栈调用 step() 继续。 */
         function next() {
-            if (aborted()) { terminate(true); return; }
-            if (i >= names.length) { relaxWalk(node, sec); step(); return; }
-            var nm = names[i++];
-            var q = lineQuery(node.kind, nm);
-            if (!q) { next(); return; }
-            if (queryState[q] === 'failed') { next(); return; }
-            if (queryState[q] === 'done') { relaxRoutes(node, q, sec); next(); return; }
-            // 缓存命中的线路零请求，不该占线路检索额度：否则热缓存下明明有数据也用不上
-            var cachedLine = !!tpLineCache.get(cityKey + '|' + q);
-            if (!cachedLine) {
-                if (node.kind === 'metro') {
-                    if (lineMetro >= TP_MAX_LINE_METRO) { next(); return; }
-                    lineMetro++;
-                } else {
-                    if (lineBus >= busCap) {
-                        // 公交补线新发现的线路走独立名额：冷启动时 busCap 常已被首轮线路用光，
-                        // 没有这条豁免，补查到的 108 路这类换乘线永远加载不了
-                        if (!busPhaseDone || lineBusRescue >= TP_MAX_BUS_AREA) { next(); return; }
-                        lineBusRescue++;
+            for (;;) {
+                if (aborted()) { terminate(true); return false; }
+                if (i >= names.length) { relaxWalk(node, sec); return true; }
+                var nm = names[i++];
+                var q = lineQuery(node.kind, nm);
+                if (!q) continue;
+                if (queryState[q] === 'failed') continue;
+                if (queryState[q] === 'done') { relaxRoutes(node, q, sec); continue; }
+                // 缓存命中的线路零请求，不该占线路检索额度：否则热缓存下明明有数据也用不上
+                var cachedLine = !!tpLineCache.get(cityKey + '|' + q);
+                if (!cachedLine) {
+                    if (node.kind === 'metro') {
+                        if (lineMetro >= TP_MAX_LINE_METRO) continue;
+                        lineMetro++;
+                    } else {
+                        if (lineBus >= busCap) {
+                            // 公交补线新发现的线路走独立名额：冷启动时 busCap 常已被首轮线路用光，
+                            // 没有这条豁免，补查到的 108 路这类换乘线永远加载不了
+                            if (!busPhaseDone || lineBusRescue >= TP_MAX_BUS_AREA) continue;
+                            lineBusRescue++;
+                        }
+                        lineBus++;
                     }
-                    lineBus++;
+                    calls++;
+                    report('检索线路');
                 }
-                calls++;
-                report('检索线路');
+                var syncCb = true, syncDone = false;
+                loadLineVariants(q, function (variants) {
+                    if (aborted()) { terminate(true); return; }
+                    if (!variants) {
+                        queryState[q] = 'failed';
+                    } else {
+                        queryState[q] = 'done';
+                        buildRoutes(q, variants);
+                        relaxRoutes(node, q, sec);
+                    }
+                    if (syncCb) { syncDone = true; return; }
+                    if (next() === true) step();
+                });
+                syncCb = false;
+                if (aborted()) return false;
+                if (syncDone) continue;
+                return false;
             }
-            loadLineVariants(q, function (variants) {
-                if (aborted()) { terminate(true); return; }
-                if (!variants) { queryState[q] = 'failed'; next(); return; }
-                queryState[q] = 'done';
-                buildRoutes(q, variants);
-                relaxRoutes(node, q, sec);
-                next();
-            });
         }
-        next();
+        return next();
     }
 
     function step() {
@@ -3182,14 +3284,16 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 if (node.kind !== 'metro' || areaUsed >= firstAreaCap || areaCovered(node) ||
                     (want === 'SUBWAY' && areaDry >= TP_AREA_DRY_STOP)) {
                     node.known = true;
-                    expand(node, item.sec);
-                    return;
+                    if (expand(node, item.sec) === false) return;
+                    continue;
                 }
-                areaLookup(node, '检索站点线路', function () { expand(node, item.sec); });
+                areaLookup(node, '检索站点线路', function () {
+                    if (aborted()) { terminate(true); return; }
+                    if (expand(node, item.sec) === true) step();
+                });
                 return;
             }
-            expand(node, item.sec);
-            return;
+            if (expand(node, item.sec) === false) return;
         }
     }
 
@@ -4114,6 +4218,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
      * 第二遍线网已在内存（queryState 全 done），只有新出现的未知站点才补请求。 */
     function afterNav() {
         tpPersistSpeeds();
+        stage('校准导航系数');
         computeNavBias();
         /* 先补导航方案证明存在的未知线路，再谈近失与第二遍：新线路的站点还没有估值，
          * 必须等第二遍展开后才能参与边界判断；放在这里也让近失分组看到它们。 */
@@ -4131,12 +4236,14 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
          * 不缩放跑一遍，用新速度刷新模型估值，再重新反推系数（纯内存，零 API）。
          * 预跑收敛会回到这里，此时近失候选用的已是新速度下的估值。 */
         if (!preRunDone) {
+            stage('校准线路速度');
             learnedRefresh = refreshLearnedSpeeds();
             if (learnedRefresh) {
                 preRunDone = true;
                 lineScales = {};
                 timeScale = 1;
                 preRun = true;
+                stage('重算模型');
                 Object.keys(nodes).forEach(function (k) { nodes[k].best = Infinity; });
                 heap = tpMakeHeap();
                 seedNodes();
@@ -4165,6 +4272,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     /* 正式第二遍：清空 best，用导航锚点与方案内锚点重新种子，带 timeScale/lineScales 松弛 */
     function finishPass() {
         var anchors = 0;
+        stage('重算模型');
         Object.keys(nodes).forEach(function (k) { if (navTrusted(nodes[k])) anchors++; });
         navAnchors = anchors;
         navPass = 2;
@@ -4492,6 +4600,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
 
     function finish() {
         if (finished) return;
+        stage('生成等时圈');
         var stList = [];
         Object.keys(nodes).forEach(function (k) {
             var n = nodes[k];
@@ -5829,10 +5938,16 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
             }
         }
         beginCircleWork(circle, true);
+        /* 重试只重发「当前在途」的高德请求：旧回调与 15s 超时整批作废、换一次新请求，
+         * 调用方仍停在原状态，进度条与已查线路/已复核导航样本都不会丢。 */
+        function retryTransit() {
+            if (apiRetryInFlight()) { toast('已重发当前高德请求，查询继续'); return; }
+            toast('当前没有待重发的高德请求：可能正在本地重算模型，请稍候');
+        }
         progressShow('实时' + MODE_LABEL[mode] + '圈计算中…', function () {
             tCtrl.aborted = true;
             onTransitDone(null, true);
-        });
+        }, retryTransit);
         buildTransitPreciseRing(comp, mode, minutes, function (d, total, text) {
             progressUpdate(d, total, text);
         }, onTransitDone, tCtrl);
