@@ -63,3 +63,12 @@
 
 - [x] `git status` 确认 `config.yaml`、`.env`、`.trae-html-share-packages/` 未入库
 - [x] 各阶段验证记录与未端到端验证的边界写入提交说明
+
+## 追加：普通公交速度模型修正（用户复查「公交是否估快」）
+
+- [x] 公交速度/候车只取与圈同时段桶的样本；同桶一条都没有时返回 null，改用同桶城市先验/制式先验
+- [x] 同桶 1~3 条薄样本走保守估速（只扣 waitMin），不再退回全线回归
+- [x] `tpCitySpeedPrior(cityKey, cls, bucket)` 由调用方传入圈的 `departBucket`，不再读挂钟时段
+- [x] 拆分 `BUS`（上限 45）与 `EXPRESSBUS`（机场大巴/高速/城际/BRT，上限 80），避免普通公交被高速样本拉快
+- [x] 合成测试：3 早峰+8 平峰从 24 降到 12.99km/h（真实 15）；只有平峰样本时早峰返回先验；60km/h 普通公交样本被拒
+- [x] `__tpDebug` 增加 `lineSpeeds[].bn`（同桶样本数）与 `cityPrior.EXPRESSBUS`
