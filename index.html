@@ -2878,7 +2878,9 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         var node = {
             key: nk + (list.length ? '#' + (list.length + 1) : ''),
             kind: kind, name: stationDisplayName(kind, name),
-            lng: lng, lat: lat, lines: {}, known: false, areaTried: false, best: Infinity
+            lng: lng, lat: lat, lines: {}, known: false, areaTried: false, best: Infinity,
+            // 模型遍的原始估值：best 在第二遍会被导航锚点地板改写，反推系数要留这一份
+            modelBest: Infinity
         };
         nodes[node.key] = node;
         list.push(node.key);
@@ -2910,6 +2912,9 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         if (isFinite(floorSec) && sec < floorSec) sec = floorSec;
         if (sec >= n.best) return;
         n.best = sec;
+        /* 模型遍（首遍/预跑/补线重跑）另存一份原始估值：第二遍之后 best 已被锚点
+         * 地板改写为导航到站时刻，再拿它反推 navBias/逐线因子会让比值恒为 1。 */
+        if (navPass < 2) n.modelBest = sec;
         n.via = via || '';
         n.rideSec = rideSec || 0;
         n.sure = sure !== false;
@@ -4176,10 +4181,13 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         var all = [], byKind = { metro: [], bus: [] };
         Object.keys(nodes).forEach(function (k) {
             var n = nodes[k];
-            if (!navTrusted(n) || !isFinite(n.best) || !isFinite(n.navSec)) return;
-            if (n.best < 300 || n.navSec < 60) return;   // 极近站比值噪声大，不参与
+            if (!navTrusted(n) || !isFinite(n.navSec)) return;
+            /* 用模型遍留下的原始估值，不能用 n.best：第二遍之后它已被锚点地板改写为
+             * 导航到站时刻，比值恒为 1，navBias 会退化成 1（本函数在补查后还会再调用）。 */
+            var model = n.modelBest;
+            if (!isFinite(model) || model < 300 || n.navSec < 60) return;   // 极近站比值噪声大，不参与
             var ride = Math.max(0, n.rideSec || 0);
-            var access = Math.max(0, n.best - ride);
+            var access = Math.max(0, model - ride);
             // 接驳占比太小（几乎全程在车上）时，比值主要由乘车误差决定，不能当接驳系数
             if (access < 180) return;
             // 分母是模型接驳，分子也必须只取接驳：导航到站时刻扣掉模型乘车
@@ -4359,14 +4367,16 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         var acc = {};
         Object.keys(nodes).forEach(function (k) {
             var n = nodes[k];
-            if (!navTrusted(n) || !isFinite(n.best) || !isFinite(n.navSec) || !n.via) return;
+            if (!navTrusted(n) || !isFinite(n.navSec) || !n.via) return;
             // 只用单线路径：多线路径的误差分不清该记给哪条线
             if ((n.lineCount || 0) > 1) return;
-            if (n.best < 300 || n.navSec < 60) return;
+            // 同 computeNavBias：必须用模型遍的原始估值，n.best 在第二遍后已是锚点时间
+            var model = n.modelBest;
+            if (!isFinite(model) || model < 300 || n.navSec < 60) return;
             var ride = Math.max(0, n.rideSec || 0);
             // 乘车占比太低时，导航差值主要来自接驳/候车，解不出可靠的线路因子
             if (ride < 300 || ride < navArriveSec(n) * 0.35) return;
-            var access = Math.max(0, n.best - ride);
+            var access = Math.max(0, model - ride);
             var base = biasFor(n.kind);
             // 导航到站时刻（不含下车后步行）反解逐线因子：不然那段出站步行会被算进乘车时间，
             // 整条线被推成「车开得更慢」
@@ -4419,7 +4429,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 timeScale = 1;
                 preRun = true;
                 stage('重算模型');
-                Object.keys(nodes).forEach(function (k) { nodes[k].best = Infinity; });
+                Object.keys(nodes).forEach(function (k) { nodes[k].best = Infinity; nodes[k].modelBest = Infinity; });
                 heap = tpMakeHeap();
                 seedNodes();
                 step();
@@ -4476,6 +4486,10 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         Object.keys(nodes).forEach(function (k) {
             var n = nodes[k];
             if (!isFinite(n.navMid)) return;
+            mids++;
+            /* 已复核站的地板就是 navArriveSec（≤ navMid），不能再被更晚的 navMid 抬高：
+             * navMid 可能来自另一套更慢的方案，抬高会改慢已核实的到站时刻并污染逐线因子。 */
+            if (navTrusted(n)) return;
             if (n.navMid < n.best) {
                 touch(k, n.navMid, '', 0, true, 0);
             } else if (n.navMid > n.best) {
@@ -4483,7 +4497,6 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 navMidRaised++;
                 heap.push({ key: k, sec: n.navMid, p: n.navMid + (n.kind === 'bus' ? TP_BUS_QUEUE_BONUS : 0) });
             }
-            mids++;
         });
         navMidAnchors = mids;
         step();
@@ -4720,7 +4733,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 discoverRemoteTransfers(function () {
                     rescueMetroGaps(function (gapLoadedAny) {
                         if (busRescuePicked.length || gapLoadedAny) {
-                            Object.keys(nodes).forEach(function (k) { nodes[k].best = Infinity; });
+                            Object.keys(nodes).forEach(function (k) { nodes[k].best = Infinity; nodes[k].modelBest = Infinity; });
                             heap = tpMakeHeap();
                             seedNodes();
                             step();
