@@ -2664,6 +2664,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 edgeAudited: navEdgeAudited, edgeNames: navEdgeNames,
                 farSkipped: navFarSkipped,
                 nosolHits: navNoSolHits, nosolWrites: navNoSolWrites,
+                rejectedKind: navRejectedKind,
                 // 导航步行速度观测：只做诊断，暂不参与 tpWalkSec。站内换乘步行也混在
                 // 里面，p90 明显低于配置配速说明导航给的是「理想步行」而非绕行估计。
                 walk: navWalkObs.n ? {
@@ -3306,6 +3307,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     var navCalls = 0, navHits = 0, navAnchors = 0, navCap = 0, learnedLines = 0, navBias = 1;
     // 负缓存：命中「该构成无方案」省下的站数 / 本轮新增确认的条数，写进 __tpDebug 核对
     var navNoSolHits = 0, navNoSolWrites = 0;
+    // 被方案构成过滤拒绝的套数（打车/城际铁路/纯步行），写进 __tpDebug 核对
+    var navRejectedKind = 0;
     var navBiasSamples = 0;
     // 地铁/公交的接驳误差量级不同，样本足够时分开取分位；否则退回全局值
     var navBiasByKind = { metro: 1, bus: 1 }, navBiasStats = null;
@@ -3387,6 +3390,24 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         if (metro && !bus) return 1;
         if (bus && !metro) return 2;
         return 0;
+    }
+
+    /* 方案是否可用于本圈构成：综合圈也不能采信「地铁+打车」「地铁+城际铁路」
+     * 或纯步行——打车/国家铁路的时间与公交地铁不可比，混进锚点会把圈画大，
+     * 还会污染接驳偏差与逐线因子。navSegModeKey 已把市域/城市轨道归成 SUBWAY，
+     * 仍标 RAILWAY 的是国家铁路。 */
+    function navPlanUsable(plan, wantMode) {
+        var metro = false, bus = false, other = false;
+        (plan.segments || []).forEach(function (sg) {
+            var key = navSegModeKey(sg);
+            if (key === 'SUBWAY') metro = true;
+            else if (key === 'BUS') bus = true;
+            else if (key === 'TAXI' || key === 'RAILWAY') other = true;
+        });
+        if (other) return false;
+        if (wantMode === 'SUBWAY') return metro && !bus;
+        if (wantMode === 'BUS') return bus && !metro;
+        return metro || bus;
     }
 
     /* 乘车段的交通工具类型；拿不到线路名时返回空串（无法判断，不登记锚点） */
@@ -3638,21 +3659,29 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 // b 按构成记下每类的最快时间：命中缓存的另一个圈类型（如地铁圈↔综合圈）
                 // 只需要这份数据，不必为同一站再花一次请求。
                 var bestSec = Infinity, bestKind = 0, bestPlan = null;
-                var samples = [], b = [null, null, null];
+                var samples = [], b = [null, null, null], rejected = 0;
                 r.plans.forEach(function (p) {
                     var sec = Number(p.time);
                     if (!isFinite(sec) || sec <= 0) return;
                     var kind = navPlanKind(p);
-                    // 注意 b[kind] 初值是 null，不能只用 isFinite 判断（isFinite(null) 为真）
-                    if (kind >= 0 && kind <= 2 && (!(b[kind] > 0) || sec < b[kind])) b[kind] = sec;
-                    var ok = want === 'SUBWAY' ? kind === 1 : (want === 'BUS' ? kind === 2 : true);
-                    if (ok && sec < bestSec) { bestSec = sec; bestKind = kind; bestPlan = p; }
+                    var usable = navPlanUsable(p, want);
+                    /* b 按构成存每类最快，供跨圈复用；只有「纯轨道/纯公交/有效混乘」
+                     * 才配写进桶里——打车、城际铁路、纯步行的 b[0] 一旦被综合圈回放，
+                     * 等于又把这些构成当成可用时间，收紧方案过滤就白做了。 */
+                    var bOk = kind === 1 || kind === 2 ||
+                        (kind === 0 && navPlanUsable(p, 'SUBWAY,BUS'));
+                    if (bOk && (!(b[kind] > 0) || sec < b[kind])) b[kind] = sec;
+                    if (!usable) rejected++;
+                    if (usable && sec < bestSec) { bestSec = sec; bestKind = kind; bestPlan = p; }
                     navLearn(p, samples);
                     navNoteLines(p);
                 });
                 if (bestSec === Infinity) {
-                    // 有响应但没有符合本圈构成的方案：记一条负缓存，有效期半天
-                    cb(null, 0, samples, Infinity, 0, { b: b, q: want, p: policyTag, noSol: true });
+                    navRejectedKind += rejected;
+                    /* 有响应但没有符合本圈构成的方案：不能写 12h 负缓存——换乘构成随
+                     * 时段变化（纯地铁圈某次只回混乘，另一时段可能就有全程轨道），写死
+                     * 会让这个站半天内彻底不复核。只有接口确认无方案（empty）才记 nq。 */
+                    cb(null, 0, samples, Infinity, 0, { b: b, q: want, p: policyTag, noSol: false });
                     return;
                 }
                 var mid = navPlanStops(bestPlan, node.key);
@@ -3954,12 +3983,13 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     }
 
     /* 导航时间能否覆盖该站到达时刻：地铁圈只认全程轨道的方案（混入公交会偏快），
-     * 公交圈只认纯公交方案；综合圈任何方案都算数——它本来就是「最快怎么走」 */
+     * 公交圈只认纯公交方案；综合圈要求方案至少含一段公交/地铁——navSearch 已经用
+     * navPlanUsable 拒掉打车/城际铁路/纯步行，能写进 navSec 的都是合格构成。 */
     function navTrusted(n) {
         if (!isFinite(n.navSec)) return false;
         if (want === 'SUBWAY') return n.navKind === 1;
         if (want === 'BUS') return n.navKind === 2;
-        return true;
+        return n.navKind === 0 || n.navKind === 1 || n.navKind === 2;
     }
 
     /* 「到站时刻」= 下车那一刻，不含高德方案末尾那段「下车后步行」。目标本身就是车站时，
