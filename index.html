@@ -966,15 +966,21 @@ function buildPreciseRing(center, mode, minutes, onProgress, onDone, ctrl) {
  *   ① 起点步行范围内的站点来自 PlaceSearch（150700 公交站 + 150500 地铁站），
  *      站点 POI 的 address 字段即途经线路名；
  *   ② 线路名 → LineSearch(extensions: all)：取站序与线路折线（高德只给一向，反向再补一条），
- *      按站间距折算区间用时；
+ *      按站间距与每站罚时折算区间用时；
  *   ③ 以到达时刻为优先级松弛：上车计候车，跨站换乘计步行 + 进出站，下车后按剩余时间步行；
  *      只有「站点线路表未知」时才补一次区域检索，调用次数由预算封顶；
  *   ④ 几何 = 起点步行盘 + 各可达站剩余步行盘 + 实际乘过的区段走廊，栅格化后合并。
- * 时间口径不再用全路网统一的均速：地铁 30km/h、公交 15km/h 只是**兜底先验**。实测逐线差异极大
- * （18 号线约 37km/h、11 号线约 43km/h、部分公交不到 6km/h，相差 3~7 倍），任取一个常数都会
- * 一半偏快一半偏慢，边界处动辄差掉一整站。所以速度改为「导航反算 + 导航复核」：
- *   ⑤ 逐线速度：AMap.Transfer 乘车段的 distance/time 反算该线含停站有效速度，按城市|线路
- *      累积进 house_tool_transit_line_speed，建图时优先用；没有样本才退回 TP_SPEED。
+ * 时间口径不再用全路网统一的均速：地铁 50km/h、公交 18km/h 运行速度只是**兜底先验**。
+ * 实测逐线有效旅速差异极大（18 号线约 37km/h、11 号线约 43km/h、部分公交不到 6km/h，
+ * 相差 3~7 倍），任取一个常数都会一半偏快一半偏慢，边界处动辄差掉一整站。所以速度改为
+ * 「导航反算 + 导航复核」：
+ *   ⑤ 逐线速度：AMap.Transfer 乘车段的 distance/time 反算该线速度，按城市|线路累积进
+ *      house_tool_transit_line_speed，建图时优先用；没有样本才退回制式先验。
+ *      **单靠一个含停站的均速不够**：同样 60km/h 的运行速度，1km 站间距的有效旅速约 33km/h，
+ *      3km 站间距约 47km/h。市区出发的样本站距小、郊区出发的样本站距大，同一条线会学出两个
+ *      不同的均速，于是市区→郊区偏慢（圈偏小）、郊区→市区偏快（圈偏大）。故把乘车时间拆成
+ *      「区间里程 / 运行速度 + 每站停站/加减速罚时」：运行速度按线学习，罚时按制式取常数，
+ *      建图时逐站累加。导航样本记录 Transfer 已返回的 via_num（途经站数），零额外请求。
  *   ⑥ 导航复核：模型跑完后，把所有「可能进圈」的站（估值 ≤ 软地平线）按估值从大到小交给
  *      导航核实——模型若系统性偏快，真实 80 分钟的站可能被估成 45 分钟，早先只查 ±22% 窄带
  *      根本碰不到这种站；先查最远的那批，才能抓住真正决定圈外沿的站点。导航时间覆盖该站，
@@ -998,7 +1004,7 @@ function buildPreciseRing(center, mode, minutes, onProgress, onDone, ctrl) {
  * 时段桶见 tpDepartBucket：Transfer 有 leaveAt 可以钉住出发时刻，默认「现在出发」，
  * 也可由用户选固定时段（早高峰 08:00 等）；缓存/几何仍必须按时段隔离，
  * 否则早高峰算出的圈下午会被直接复用。 */
-var TRANSIT_PRECISE_VER = 'tp5';
+var TRANSIT_PRECISE_VER = 'tp6';
 var TP_DETOUR = 1.3;                             // 步行绕行系数（直线 → 实际路径）
 var TP_PLATFORM = 60;                            // 换乘进出站/站台步行（秒）
 var TP_XFER_RADIUS = 400;                        // 站间步行换乘的最大直线距离（米）
@@ -1014,8 +1020,6 @@ var TP_AREA_DRY_STOP = 4;                        // 地铁圈连续多少次区�
 var TP_AREA_PAGE = 50;                           // PlaceSearch 单页条数（JSAPI 2.0 支持 50）
 var TP_AREA_COVER_MIN = 500;                     // 覆盖半径下限：返回 1~2 条时别几百米就重查一遍
 var TP_AREA_COVER_PAD = 200;                     // 覆盖半径在实际最远站之外留的缓冲（米）
-// 兜底先验（含停站）：只有该线路没学到任何导航样本时才用，值取上海地铁/公交的中位水平
-var TP_SPEED = { SUBWAY: 35, BUS: 12 };
 /* 非编号轨道线无法按编号枚举，站点地址也不一定覆盖（浦江线只在 8 号线终点沈杜公路
  * 换乘，区域检索未必撒到那里）。按城市列出已知专名线路，每圈补查一次；命中 30 天
  * 线路缓存后不耗额度。线路表有三层来源，后者覆盖前者的同名条目：
@@ -1258,23 +1262,37 @@ fetch('special-lines.json')
  * 1020/900/870 秒；差的那 150 秒就是候车。候车是**加性固定开销**（t = d/v + W），
  * 不随距离增长，所以短区间摊得狠：18号线 6.1km 样本 raw 26.9km/h、22.5km 样本
  * raw 39.2km/h，扣同一个 150 秒会把长区间系统性高估、短区间仍偏低。
- * v4 存原始样本（含出发时段桶），用 Theil-Sen 同时估 v 与 W，并且：
+ * 另一项加性开销是**每站停站与加减速**（t = W + d/v_run + hop×h）：同样 60km/h
+ * 运行速度，1km 站间距的有效旅速约 33km/h，3km 站间距约 47km/h。只学一个含停站
+ * 均速时，样本站距小的线路会学慢、站距大的会学快；把该均速套到整条线，市区段偏快、
+ * 郊区段偏慢，圈因此从市区出发偏小、从郊区出发偏大。故 v5 起：
+ *   - 样本存 [米, 原始秒, 时段桶, 区间数]，区间数取 Transfer 的 via_num+1；
+ *   - 拟合前先扣掉 hop×区间数，Theil-Sen 的斜率是**运行速度**，截距才是候车；
+ *   - 建图时每过一个站间区间加一次制式罚时，不再用均速一把套到底。
+ * 运行速度用 Theil-Sen 稳健斜率，并且：
  *   - **直接用稳健斜率折算 v**，不再用全部样本做距离加权，避免单个长区间离群值翻盘；
  *   - 距离跨度不足时退回按样本中位数估速，至少不让单个离群样本主导；
  *   - 候车优先按当前出发时段桶估，样本不足才用全线中位数，最后夹到该制式上限；
  *   - 建图使用逐线候车，而不是所有线路都固定 150 秒。
  * 口径带版本号，改口径时旧样本整体作废，否则新旧混算永远调不回来。 */
-var TP_SPEED_VER = 4;                                     // 1=含候车, 2=固定扣候车, 3=回归, 4=稳健斜率+时段候车+制式
+var TP_SPEED_VER = 5;                                     // 1=含候车, 2=固定扣候车, 3=回归, 4=稳健斜率+时段候车+制式, 5=运行速度+每站罚时
 /* 速度制式与学习参数。普通地铁、市域铁路、磁浮、轻轨的旅行速度相差一个数量级，
- * 不能共用 SUBWAY=[25,120] 一套范围：磁浮约 200km/h 会被上限拒绝后退回 35；
- * 市域机场线初期 59km/40min（约 89km/h）会被 35 的 prior 严重低估；轻轨 20~25km/h
- * 会被下限拒绝后反而退回更快的 35，三种都直接扭曲等时圈。 */
+ * 不能共用 SUBWAY=[25,120] 一套范围：磁浮约 200km/h 运行速度会被普通地铁上限拒绝后退回 50；
+ * 市域机场线初期 59km/40min（约 89km/h）会被 50 的 prior 严重低估；轻轨 20~25km/h
+ * 会被下限拒绝后反而退回更快的 50，三种都直接扭曲等时圈。
+ * prior/range 是**运行速度**（不含停站与候车）；hop 是每个站间区间的停站+加减速
+ * 罚时（秒），dwell 是其中**终点站停站**的部分。拟合时扣 hop×区间数，截距会少掉
+ * 一个 dwell（终点站停站不计入乘客乘车时间），故候车要加回 dwell、建图时每趟车
+ * 减一次 dwell；否则发车间隔短的线路会把真实候车估低 30 秒，甚至跌破 waitMin 被
+ * 误判成「样本不含候车」。地铁 45s ≈ 停站 30s + 加减速 15s；公交站距短、停站快，
+ * 取 30s（停站 20s + 加减速 10s）。逐线只学运行速度，罚时按制式取常数——
+ * 3 参数逐线回归在 4~8 个样本上不可辨识，硬拟合会把单站异常放大成整条线的偏差。 */
 var TP_SPEED_SPEC = {
-    SUBWAY:    { range: [25, 120], raw: [12.5, 180], prior: 35,  wait: 150, waitMin: 60,  waitMax: 420, learnMin: 3000 },
-    REGIONAL:  { range: [35, 180], raw: [20, 220],   prior: 90,  wait: 420, waitMin: 120, waitMax: 900, learnMin: 3000 },
-    MAGLEV:    { range: [80, 300], raw: [40, 450],   prior: 180, wait: 420, waitMin: 120, waitMax: 900, learnMin: 3000 },
-    LIGHTRAIL: { range: [15, 40],  raw: [7.5, 60],   prior: 25,  wait: 180, waitMin: 60,  waitMax: 480, learnMin: 2000 },
-    BUS:       { range: [4, 30],   raw: [2, 45],     prior: 12,  wait: 240, waitMin: 90,  waitMax: 480, learnMin: 3000 }
+    SUBWAY:    { range: [25, 120], raw: [12.5, 180], prior: 50,  wait: 150, waitMin: 60,  waitMax: 420, learnMin: 3000, hop: 45, dwell: 30 },
+    REGIONAL:  { range: [35, 180], raw: [20, 220],   prior: 120, wait: 420, waitMin: 120, waitMax: 900, learnMin: 3000, hop: 50, dwell: 35 },
+    MAGLEV:    { range: [80, 300], raw: [40, 450],   prior: 220, wait: 420, waitMin: 120, waitMax: 900, learnMin: 3000, hop: 40, dwell: 25 },
+    LIGHTRAIL: { range: [15, 45],  raw: [7.5, 60],   prior: 30,  wait: 180, waitMin: 60,  waitMax: 480, learnMin: 2000, hop: 30, dwell: 20 },
+    BUS:       { range: [4, 40],   raw: [2, 45],     prior: 18,  wait: 240, waitMin: 60,  waitMax: 480, learnMin: 3000, hop: 30, dwell: 20 }
 };
 var TP_SPEED_FIT_STABILITY = 1.35;                        // 留一斜率相对中位数的最大偏离；超过视为回归不稳
 var TP_SPEED_SAMPLES_MAX = 16;                            // 每条线路保留的原始样本数上限
@@ -1309,6 +1327,18 @@ var TP_NAV_MID_REFINE_MAX = 6;
 // 它们既进不了近失池（est ≤ 目标），也进不了 navMid 疑点池，主波采样又可能抽不到，
 // 按未校准线路每组补一个最接近边界的，避免整条线系统性低估漏进圈
 var TP_NAV_UNCAL_REFINE_MAX = 6;
+/* 圈边内侧校准：近失池只收圈外站、三不管池只收未校准线路，都覆盖不到「线路已校准、
+ * 模型说在圈内」的边缘站。模型在这一段哪怕只偏快 10%（高峰公交速度、步行配速），
+ * 它们就会原样留在圈里——实测古北新城 08:30 纯地铁到芳甸路 71.8 分钟，模型只估到
+ * 60 附近；混乘方案（87路→9号线）反而只要 65.5，拿混乘时间校验地铁圈会误判。
+ * 每条线取「模型仍在内、离边界最近」的一个站补查，避免同线重复；只在目标时长的
+ * 85% 以内补，深在圈内的站不浪费请求（60 分钟圈约 51 分钟起）。斜穿城区时第一段
+ * 步行常被 1.3 绕行系数低估 5~10 分钟，92% 的窗口会漏掉模型 54 分钟这类站——高德
+ * 08:30 纯地铁实测向城路 74.6、世纪大道 66.8，向城路反而更晚，模型却可能把后者
+ * 核出圈、前者留下。
+ */
+var TP_NAV_EDGE_AUDIT_MAX = 10;
+var TP_NAV_EDGE_AUDIT_NEAR = 0.85;
 // 导航方案里出现、但线网没加载的线路：补 LineSearch 的上限。
 // 真实换乘路径已经证明「这条线能接上」，把它的站点写回线网比几何启发式可靠得多。
 var TP_MAX_NAV_LINES = 8;
@@ -1475,9 +1505,10 @@ var tpMetroMax = loadJson(TP_METRO_MAX_KEY, {});
 if (!tpMetroMax || typeof tpMetroMax !== 'object') tpMetroMax = {};
 
 /* ---------- 逐线速度表（导航反算，跨会话复用） ----------
- * 键 = 城市|速度制式|线路，值 = {v: 口径, s: [[米, 原始秒, 出发时段桶], ...], ts: 时间戳}。
- * 存原始样本而非累计值，才能用回归把「候车（加性）」与「旅速（乘性）」分开。
- * 样本超过上限时丢最旧的一半，避免运营图调整后老数据永久霸占。 */
+ * 键 = 城市|速度制式|线路，值 = {v: 口径, s: [[米, 原始秒, 出发时段桶, 区间数], ...], ts}。
+ * 存原始样本而非累计值，才能用回归把「候车（加性）」「停站罚时（按站数）」「运行速度
+ * （乘性）」分开。区间数由导航段的 via_num+1 得到；样本超过上限时丢最旧的一半，
+ * 避免运营图调整后老数据永久霸占。 */
 var TP_SPEED_CACHE_KEY = 'house_tool_transit_line_speed';
 var TP_SPEED_CACHE_MAX = 400;
 var TP_SPEED_CACHE_TTL = 60 * 24 * 3600 * 1000;
@@ -1517,24 +1548,40 @@ function tpLineNorm(name) {
 function tpRegionalName(name, type) {
     return /市域(?!公交|巴士|\d)|机场联络线/.test(String(name || '') + String(type || ''));
 }
+/* 高德把公交也塞进 LineSearch，type 写「普通公交/公交线路」。类型已经明说是公交，
+ * 名字再像轨道也不能按轨道建图。 */
+function tpBusType(type) {
+    return /公交|巴士|轮渡|摆渡|BRT/i.test(String(type || ''));
+}
+/* 「接驳线/短驳」是接驳公交的名字，轨道线不会这么叫。 */
+function tpBusName(name) {
+    return /接驳线|接驳专线|短驳/i.test(tpStripTailParens(name));
+}
 /* 轨道关键词是“是否按轨道建图”的判据；注意高德官方 transit_mode 还有 METRO_RAIL，
  * 不能只认 SUBWAY。RAILWAY 通常是火车，单看 transit_mode 不能当轨道（市域铁路的
  * RAILWAY 由 navSegModeKey 按线路名另行识别）。
  * 浦江线是胶轮 APM，名字里没有「地铁/轨道」，高德还可能把它标成 BUS；不在这里
- * 显式识别，整条线会被当成公交，在地铁圈里直接丢掉。 */
+ * 显式识别，整条线会被当成公交，在地铁圈里直接丢掉。
+ * 方向后缀里会混进站名（实测「857路(中山公园地铁站--金汇南路吴中路)」「陆家嘴金融城
+ * 4路(陆家嘴地铁站--东绣路锦和路)」），不剥掉就会把普通公交当成 45km/h 的地铁建进
+ * 线网——地铁圈凭空多出跨城快速通道，比漏一条线更糟。 */
 function tpRailName(name, type) {
+    if (tpBusType(type) || tpBusName(name)) return false;
+    var nm = tpStripTailParens(name);
     return /地铁|轨道|轻轨|单轨|有轨电车|导轨式|磁浮|磁悬浮|浦江线|胶轮|APM|云巴|空轨/i
-        .test(String(name || '') + String(type || '')) || tpRegionalName(name, type);
+        .test(nm + String(type || '')) || tpRegionalName(nm, type);
 }
 /* 速度制式比建图方式更细：磁浮、市域铁路与轻轨都按轨道建图，但旅速范围完全不同。
  * 线路名与 type 一起看：高德实际会返回「磁浮线 / 磁悬浮列车线路」，
  * 也有城市把磁浮命名为「机场线」，只看名字会漏掉。 */
 function tpSpeedClass(mode, name, type) {
-    var label = String(name || '') + String(type || '');
+    // 类型/名字已判定是公交时，即使名字里带「地铁X号线」也按公交速度
+    if (tpBusType(type) || tpBusName(name)) return 'BUS';
+    var label = tpStripTailParens(name) + String(type || '');
     if (/磁浮|磁悬浮/.test(label)) return 'MAGLEV';
-    // 浦江线/APM 胶轮捷运、云巴/空轨旅速约 25~30km/h，与轻轨同档，不能套普通地铁 35~120
+    // 浦江线/APM 胶轮捷运、云巴/空轨旅速约 25~30km/h，与轻轨同档，不能套普通地铁 25~120
     if (/浦江线|胶轮|APM|有轨电车|轻轨|单轨|导轨式|云巴|空轨/i.test(label)) return 'LIGHTRAIL';
-    // 市域机场线初期约 89km/h，普通地铁先验 35 会把圈画小
+    // 市域机场线初期约 89km/h，普通地铁运行速度先验 50 会把圈画小
     if (tpRegionalName(name, type)) return 'REGIONAL';
     return mode === 'BUS' ? 'BUS' : 'SUBWAY';
 }
@@ -1550,6 +1597,45 @@ function tpMedian(list) {
     var m = a.length >> 1;
     return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
 }
+/* 加权中位数：薄样本反推运行速度时按「有效乘车秒」加权，长区间比短区间可信。 */
+function tpWeightedMedian(vals, weights) {
+    var pairs = [], total = 0;
+    for (var i = 0; i < vals.length; i++) {
+        if (!isFinite(vals[i]) || !(weights[i] > 0)) continue;
+        pairs.push([vals[i], weights[i]]);
+        total += weights[i];
+    }
+    if (!pairs.length) return NaN;
+    pairs.sort(function (a, b) { return a[0] - b[0]; });
+    var acc = 0;
+    for (var j = 0; j < pairs.length; j++) {
+        acc += pairs[j][1];
+        if (acc >= total / 2) return pairs[j][0];
+    }
+    return pairs[pairs.length - 1][0];
+}
+/* 每站罚时（秒/站间区间）：停站 + 加减速损失。运行速度按线学，罚时按制式取常数——
+ * 逐线 3 参数回归在 4~8 个样本上不可辨识，硬拟合会把单个异常站放大成整条线的偏差。 */
+function tpSpeedHopSec(cls) {
+    var spec = TP_SPEED_SPEC[cls] || TP_SPEED_SPEC.SUBWAY;
+    return Number(spec.hop) || 0;
+}
+/* 每站罚时里属于「停站」的部分：拟合的截距是 W−dwell（终点站停站不计入乘车），
+ * 候车要把它加回来，建图时每趟车减一次。 */
+function tpSpeedDwellSec(cls) {
+    var spec = TP_SPEED_SPEC[cls] || TP_SPEED_SPEC.SUBWAY;
+    return Number(spec.dwell) || 0;
+}
+/* 把导航样本的原始乘车秒换算成「纯运行秒」：t' = t − 每站罚时 × 区间数。
+ * 之后 Theil-Sen 的斜率就是运行速度的倒数，截距才是候车。 */
+function tpSpeedAdjSamples(samples, hopSec) {
+    var out = [];
+    for (var i = 0; i < samples.length; i++) {
+        var s = samples[i];
+        out.push([s[0], s[1] - hopSec * (Number(s[3]) || 0), s[2]]);
+    }
+    return out;
+}
 function tpPairSlopeMedian(samples, skip) {
     var slopes = [];
     for (var a = 0; a < samples.length; a++) {
@@ -1564,6 +1650,7 @@ function tpPairSlopeMedian(samples, skip) {
     return slopes.length >= 3 ? tpMedian(slopes) : NaN;
 }
 /* Theil-Sen 回归：斜率取所有样本对的中位数，抗离群点。
+ * 传入的样本应已由 tpSpeedAdjSamples 扣掉每站罚时，斜率 = 1/运行速度。
  * 返回 {slope: 秒/米, wait: 截距秒}；样本太少、距离跨度不足或留一检验不稳返回 null。
  * 留一检验专门防小样本：4 个点里一个离群值能占一半样本对，仅靠中位数并不可靠。 */
 function tpSpeedFit(samples) {
@@ -1593,6 +1680,7 @@ function tpSpeedFit(samples) {
     return { slope: slope, wait: tpMedian(waits) };
 }
 /* 候车：优先使用当前出发时段桶的截距；同桶样本不足 3 个时退回全线中位数。
+ * 传入的样本是已扣停站罚时的运行秒，截距不再混入「平均每站停多久」。
  * 上限按制式设置（磁浮/低班次市域线可比普通地铁大得多），超限夹到上限而不是
  * 突然退回 150 秒——后者会让低班次线路在临界处少算好几分钟。
  * learned 只在「候车确实由回归截距得出」时为真：负截距或低于该制式最小发车间隔
@@ -1605,7 +1693,8 @@ function tpSpeedWaitFor(samples, fit, bucket, spec) {
         if (bucket && samples[i][2] !== bucket) continue;
         local.push(samples[i][1] - fit.slope * samples[i][0]);
     }
-    var wait = local.length >= 3 ? tpMedian(local) : fit.wait;
+    // 截距是 W−dwell：终点站停站不计入乘客乘车时间，候车要把这一站加回来
+    var wait = (local.length >= 3 ? tpMedian(local) : fit.wait) + (Number(spec.dwell) || 0);
     /* 候车小到不合常理（低于该制式最小发车间隔）通常说明样本时间不含候车，
      * 此时不能用 0~20 秒冒充已校准，退回制式先验并让偏差系数保守化。 */
     if (!(wait >= (spec.waitMin || 0))) return { wait: spec.wait, learned: false };
@@ -1613,83 +1702,140 @@ function tpSpeedWaitFor(samples, fit, bucket, spec) {
     if (wait > spec.waitMax) return { wait: spec.waitMax, learned: true };
     return { wait: wait, learned: true };
 }
-/* 从一条速度表记录算出可用信息。速度表与城市级先验共用，避免两套拟合逻辑漂移。 */
-function tpSpeedInfoFromEntry(e, cls, bucket) {
+/* 从一条速度表记录算出可用信息。速度表与城市级先验共用，避免两套拟合逻辑漂移。
+ * 样本先扣掉每站罚时再回归，所以 speed 是运行速度；截距是 W−dwell，
+ * tpSpeedWaitFor 会加回 dwell，返回的 wait 是纯候车。 */
+function tpSpeedInfoFromEntry(e, cls, bucket, waitPrior) {
     if (!e || e.v !== TP_SPEED_VER || !Array.isArray(e.s) || !e.s.length) return null;
     if (Date.now() - (e.ts || 0) > TP_SPEED_CACHE_TTL) return null;
     var samples = e.s;
     var spec = TP_SPEED_SPEC[cls] || TP_SPEED_SPEC.SUBWAY;
-    var fit = tpSpeedFit(samples);
-    var speed, wait = spec.wait, waitLearned = false, source = 'median';
+    var hopSec = tpSpeedHopSec(cls);
+    var adj = tpSpeedAdjSamples(samples, hopSec);
+    var fit = tpSpeedFit(adj);
+    /* 薄样本只有 1~3 条时无法同时估 v 与 W，只能扣一个先验候车。用同城同制式
+     * 已拟合线路的候车中位数（零请求）比全局常数更贴近本地发车间隔。 */
+    var baseWait = (isFinite(waitPrior) && waitPrior > 0) ? waitPrior : spec.wait;
+    var speed, wait = baseWait, waitLearned = false, source = 'median';
     if (fit) {
-        var useFit = fit;
+        var useFit = fit, useAdj = adj;
         /* 公交受路况影响远大于地铁：当前时段样本足够时用同桶回归同时重估速度与候车，
          * 否则早高峰会套用平峰/夜间学到的高速度。地铁旅速全天稳定，不按桶拆。 */
         if (cls === 'BUS' && bucket) {
             var local = [];
             for (var b = 0; b < samples.length; b++) {
-                if (samples[b][2] === bucket) local.push(samples[b]);
+                if (samples[b][2] === bucket) local.push(adj[b]);
             }
             var lf = local.length >= 4 ? tpSpeedFit(local) : null;
-            if (lf) useFit = lf;
+            if (lf) { useFit = lf; useAdj = local; }
         }
         speed = 3.6 / useFit.slope;
-        var wi = tpSpeedWaitFor(samples, useFit, bucket, spec);
+        var wi = tpSpeedWaitFor(useAdj, useFit, bucket, spec);
         wait = wi.wait;
         waitLearned = wi.learned;
         source = 'fit';
     } else {
-        var implied = [];
+        var implied = [], weights = [];
         /* 公交的薄样本（回归不稳）不能假设时间一定含候车：只扣最小候车，宁可把速度
-         * 估慢，也别让 1~3 个样本把公交估快。地铁/磁浮旅速稳定，仍按先验候车扣。 */
-        var deduct = cls === 'BUS' ? (spec.waitMin || 0) : spec.wait;
+         * 估慢，也别让 1~3 个样本把公交估快。地铁/磁浮旅速稳定，仍按先验候车扣。
+         * 停站罚时按样本自己的区间数扣，终点站停站（dwell）再加回来；长区间权重更高。 */
+        var deduct = cls === 'BUS' ? (spec.waitMin || 0) : baseWait;
+        var dwellSec = tpSpeedDwellSec(cls);
         for (var i = 0; i < samples.length; i++) {
-            var eff = samples[i][1] - deduct;
-            if (eff > 30) implied.push(samples[i][0] / eff * 3.6);
+            var eff = samples[i][1] - deduct - hopSec * (Number(samples[i][3]) || 0) + dwellSec;
+            if (eff > 60) {
+                implied.push(samples[i][0] / eff * 3.6);
+                weights.push(eff);
+            }
         }
-        speed = tpMedian(implied);
+        speed = tpWeightedMedian(implied, weights);
     }
     var bucketN = 0;
     for (var j = 0; j < samples.length; j++) if (samples[j][2] === bucket) bucketN++;
     if (!isFinite(speed) || speed < spec.range[0] || speed > spec.range[1]) return null;
     return {
         speed: speed, wait: wait, cls: cls, n: samples.length, bucketN: bucketN,
-        source: source, waitLearned: waitLearned
+        source: source, waitLearned: waitLearned, hop: hopSec
     };
+}
+/* 只算「回归已经能定出候车」的线路，供城市候车先验用；不依赖 waitPrior，避免递归。 */
+function tpEntryFitWait(e, cls, bucket) {
+    if (!e || e.v !== TP_SPEED_VER || !Array.isArray(e.s) || !e.s.length) return 0;
+    var spec = TP_SPEED_SPEC[cls] || TP_SPEED_SPEC.SUBWAY;
+    var adj = tpSpeedAdjSamples(e.s, tpSpeedHopSec(cls));
+    var fit = tpSpeedFit(adj);
+    if (!fit) return 0;
+    var useFit = fit, useAdj = adj;
+    if (cls === 'BUS' && bucket) {
+        var local = [];
+        for (var b = 0; b < e.s.length; b++) {
+            if (e.s[b][2] === bucket) local.push(adj[b]);
+        }
+        var lf = local.length >= 4 ? tpSpeedFit(local) : null;
+        if (lf) { useFit = lf; useAdj = local; }
+    }
+    var wi = tpSpeedWaitFor(useAdj, useFit, bucket, spec);
+    return wi.learned ? wi.wait : 0;
+}
+/* 城市级候车先验：同城同制式已有 ≥3 条线拟合出候车时取中位数；否则 0，退回制式常数。
+ * 薄样本估运行速度时要扣掉候车，差 60 秒在 8km 样本上就是约 10% 的速度误差。 */
+var tpCityWaitCache = {};
+function tpCityWaitPrior(cityKey, cls, bucket) {
+    if (!cityKey) return 0;
+    var ck = cityKey + '|' + cls + '|' + (bucket || '');
+    if (tpCityWaitCache.hasOwnProperty(ck)) return tpCityWaitCache[ck];
+    var pre = cityKey + '|' + cls + '|';
+    var waits = [];
+    Object.keys(tpSpeedCache).forEach(function (k) {
+        if (k.indexOf(pre) !== 0) return;
+        var w = tpEntryFitWait(tpSpeedCache[k], cls, bucket);
+        if (w > 0) waits.push(w);
+    });
+    tpCityWaitCache[ck] = waits.length >= 3 ? tpMedian(waits) : 0;
+    return tpCityWaitCache[ck];
 }
 function tpLineSpeedInfo(cityKey, mode, name, bucket, type) {
     var ki = tpSpeedKeyInfo(cityKey, mode, name, type);
     if (!ki) return null;
-    return tpSpeedInfoFromEntry(tpSpeedCache[ki.key], ki.cls, bucket);
+    return tpSpeedInfoFromEntry(tpSpeedCache[ki.key], ki.cls, bucket,
+        tpCityWaitPrior(cityKey, ki.cls, bucket));
 }
 
-/* 城市级速度先验：冷启动时该城市一条线都还没学到，全体套制式先验（地铁 35、公交 12）
- * 会让快线偏慢、慢线偏快。速度表里同城同制式其它线路的样本是零请求的先验：
+/* 城市级速度先验：冷启动时该城市一条线都还没学到，全体套制式先验（地铁 50、公交 18
+ * 运行速度）会让快线偏慢、慢线偏快。速度表里同城同制式其它线路的样本是零请求的先验：
  * 逐线估速度后取中位数（至少 3 条线才可信），没有样本才退回 spec.prior。
  * 只读 tpSpeedCache，不产生任何高德请求。 */
 var tpCityPriorCache = {};
 function tpCitySpeedPrior(cityKey, cls) {
     if (!cityKey) return 0;
-    var ck = cityKey + '|' + cls;
-    if (tpCityPriorCache.hasOwnProperty(ck)) return tpCityPriorCache[ck];
-    var pre = ck + '|';
     var bucket = tpDepartBucket();
+    // 时段桶进缓存键：公交在早高峰/平峰学到的速度不同，跨桶复用会把峰谷差异抹平
+    var ck = cityKey + '|' + cls + '|' + bucket;
+    if (tpCityPriorCache.hasOwnProperty(ck)) return tpCityPriorCache[ck];
+    var pre = cityKey + '|' + cls + '|';
     var speeds = [];
+    var wp = tpCityWaitPrior(cityKey, cls, bucket);
     Object.keys(tpSpeedCache).forEach(function (k) {
         if (k.indexOf(pre) !== 0) return;
-        var info = tpSpeedInfoFromEntry(tpSpeedCache[k], cls, bucket);
+        var info = tpSpeedInfoFromEntry(tpSpeedCache[k], cls, bucket, wp);
         if (info) speeds.push(info.speed);
     });
     tpCityPriorCache[ck] = speeds.length >= 3 ? tpMedian(speeds) : 0;
     return tpCityPriorCache[ck];
 }
 
-function tpLearnLineSpeed(cityKey, mode, name, distM, sec, bucket, type) {
+function tpLearnLineSpeed(cityKey, mode, name, distM, sec, bucket, type, hops) {
     if (!cityKey || !distM || !sec) return false;
+    // 没有区间数就无法把停站罚时从运行速度里分出来；宁可少一条样本，也不混入旧口径
+    var hp = Number(hops);
+    if (!(hp >= 1) || hp > 300) return false;
     var ki = tpSpeedKeyInfo(cityKey, mode, name, type);
     if (!ki) return false;
     var spec = TP_SPEED_SPEC[ki.cls] || TP_SPEED_SPEC.SUBWAY;
     if (distM < spec.learnMin) return false;
+    // 样本总用时连「每站罚时的一半」都不到，说明区间数取错（并行线路/缓存估算），
+    // 扣完会得到负运行时间；宁可丢这条样本。
+    if (sec <= (spec.hop || 0) * hp * 0.5) return false;
     // 只存原始样本，脏数据靠「距离门槛 + 速度范围」过滤，不预先扣候车
     var v = distM / sec * 3.6;
     if (!(v >= spec.raw[0] && v <= spec.raw[1])) return false;
@@ -1701,17 +1847,19 @@ function tpLearnLineSpeed(cityKey, mode, name, distM, sec, bucket, type) {
         e = tpSpeedCache[ki.key] = { s: [], v: TP_SPEED_VER };
     }
     var b = String(bucket || '');
-    // 去重：热缓存回放（replayNav）会把同一批样本反复灌进来；相同 (距离,秒,时段)
+    // 去重：热缓存回放（replayNav）会把同一批样本反复灌进来；相同 (距离,秒,时段,区间数)
     // 才是同一观测。过期记录已在上面清空，因此这里不会阻止新观测刷新 TTL。
     for (var i = 0; i < e.s.length; i++) {
-        if (e.s[i][0] === distM && e.s[i][1] === sec && String(e.s[i][2] || '') === b) return true;
+        if (e.s[i][0] === distM && e.s[i][1] === sec && String(e.s[i][2] || '') === b
+            && (Number(e.s[i][3]) || 0) === hp) return true;
     }
     if (e.s.length >= TP_SPEED_SAMPLES_MAX) e.s.splice(0, Math.floor(TP_SPEED_SAMPLES_MAX / 2));
-    e.s.push([distM, sec, b]);
+    e.s.push([distM, sec, b, hp]);
     e.ts = now;
     tpSpeedDirty = true;
     // 新样本可能改变同城同制式的中位先验；让下一次 buildRoutes/诊断重新计算
     tpCityPriorCache = {};
+    tpCityWaitCache = {};
     return true;
 }
 
@@ -1740,12 +1888,14 @@ function tpSpeedSig(city) {
         // 线路键本身也进哈希：只哈希键长度会让两条同长度线路互换样本时签名不变。
         h = (h ^ k.length) >>> 0;
         for (var c = 0; c < k.length; c++) h = Math.imul(h ^ k.charCodeAt(c), 16777619) >>> 0;
-        // 逐样本哈希（d,t,时段），任一增/删/改都让签名变化。
+        // 逐样本哈希（d,t,时段,区间数），任一增/删/改都让签名变化。
         var pairs = e.s.slice().sort(function (a, b) {
-            return a[0] - b[0] || a[1] - b[1] || String(a[2] || '').localeCompare(String(b[2] || ''));
+            return a[0] - b[0] || a[1] - b[1] || String(a[2] || '').localeCompare(String(b[2] || ''))
+                || (Number(a[3]) || 0) - (Number(b[3]) || 0);
         });
         for (var i = 0; i < pairs.length; i++) {
             h = (Math.imul(h ^ Math.round(pairs[i][0]), 16777619) ^ Math.round(pairs[i][1])) >>> 0;
+            h = Math.imul(h ^ (Number(pairs[i][3]) || 0), 16777619) >>> 0;
             var bs = String(pairs[i][2] || '');
             for (var j = 0; j < bs.length; j++) h = Math.imul(h ^ bs.charCodeAt(j), 16777619) >>> 0;
         }
@@ -2005,7 +2155,8 @@ function navHitKind(e, want) {
 }
 /* mo 存本次采信方案的构成（1 全程轨道 / 2 全程公交 / 0 混合）；b = 各构成的最快门到门秒
  * （索引 0/1/2，缺失为 null），跨圈复用它；q = 写入时的圈类型，pl 为策略（LT/NS）。
- * v = 逐线速度样本 [线路名, 模式, 距离, 秒]，m = 目标站的方案内到达时刻，w = 最后一段步行。
+ * v = 逐线速度样本 [线路名, 模式, 距离, 秒, 类型, 区间数]，m = 目标站的方案内到达时刻，
+ * w = 最后一段步行。
  * m 属于「当时采信的那套方案」，跨圈命中时不回放（构成不同，下车时刻不可比）；w 与构成无关。
  * 合并写：同一站可能先被综合圈查过（b 有轨道/混合）、再被公交圈查过（只有纯公交），
  * 后一次不能把前一次已经证实的时间冲掉。 */
@@ -2396,8 +2547,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             horizon: Math.round(horizonSec / 60),
             caps: { area: areaCap, metro: TP_MAX_LINE_METRO, bus: busCap, nav: navCap },
             lines: { metro: lineMetro, bus: lineBus },
-            // 本次建图实际采用的逐线速度/候车：学到的是「扣候车」口径，没学的走制式先验。
-            // 圈偏小先看这里——18/9 号线一度是 26.9/27.5，比兜底 35 还慢。
+            // 本次建图实际采用的逐线运行速度/候车/每站罚时。kmh 是不含停站与候车的
+            // 运行速度，hop 是每个站间区间的停站+加减速秒数；没学到的走制式先验。
             lineSpeeds: (function () {
                 var o = {};
                 Object.keys(routes).forEach(function (q2) {
@@ -2406,6 +2557,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                         var nm = String(rt2.name || q2).replace(/[(（].*$/, '');
                         o[nm] = {
                             kmh: Math.round(rt2.spd * 10) / 10,
+                            hop: Math.round(rt2.hop || 0),
+                            dwell: Math.round(rt2.dwell || 0),
                             wait: Math.round(rt2.wait || 0),
                             cls: rt2.speedClass || '',
                             n: rt2.speedN || 0,
@@ -2428,6 +2581,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 pruned: navPruned, cal: navCal, refineGroups: navRefineGroups,
                 refineSkipped: navRefineSkipped, refineLineSkipped: navRefineLineSkipped,
                 hubRefined: navHubRefined, midRefined: navMidRefined, uncalRefined: navUncalRefined,
+                edgeAudited: navEdgeAudited, edgeNames: navEdgeNames,
                 farSkipped: navFarSkipped,
                 nosolHits: navNoSolHits, nosolWrites: navNoSolWrites,
                 // 导航步行速度观测：只做诊断，暂不参与 tpWalkSec。站内换乘步行也混在
@@ -2814,7 +2968,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
 
     /* 查一条已加载线路的逐线速度与候车。LineSearch 没有 transit_mode，只能靠名字
      * 判方式；速度表键只含「城市|速度制式|线路」，mode 只影响制式判定。不要跨 mode
-     * 回退：公交段一旦被导航误标成 SUBWAY，就会借用地铁速度（35~100km/h）把公交圈画大。 */
+     * 回退：公交段一旦被导航误标成 SUBWAY，就会借用地铁运行速度（25~120km/h）把公交圈画大。 */
     function routeSpeedInfo(mode, lineName, queryName, lineType) {
         return tpLineSpeedInfo(cityKey, mode, lineName, departBucket, lineType)
             || tpLineSpeedInfo(cityKey, mode, queryName, departBucket, lineType);
@@ -2833,7 +2987,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
              * 「空港线」查询带回的机场巴士一起算成轨道）。 */
             var m = (tpRailName(v.n, v.t) || tpSpecialEntry(cityKey, v.n)) ? 'SUBWAY' : 'BUS';
             if (!modeAllowed(m)) return;
-            // 速度优先取导航反算的逐线值（18 号线 37、11 号线 43、慢速公交 6 以下都能覆盖），
+            // 速度优先取导航反算的逐线运行速度（18 号线、11 号线、慢速公交都能覆盖），
             // 学不到才退回该制式先验；同一线路不同变体（上下行）共用同一条记录。
             var info = routeSpeedInfo(m, v.n, q, v.t);
             var cls = info ? info.cls : tpSpeedClass(m, v.n, v.t);
@@ -2843,6 +2997,10 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             // 仍没有足够样本才退回制式先验
             var spd = info ? info.speed : (tpCitySpeedPrior(cityKey, cls) || spec.prior);
             var wait = info ? info.wait : spec.wait;
+            // 每过一个站间区间加一次停站/加减速罚时：运行速度相同、站距越小旅速越低。
+            // 终点站停站不计入乘客乘车时间，relaxRoutes 里每趟车再减一次 dwell。
+            var hopSec = info ? info.hop : spec.hop;
+            var dwellSec = tpSpeedDwellSec(cls);
             var vms = spd * 1000 / 3600;
             var keys = [], pos = [], cum = [], t = 0, prev = null, prevIdx = -1;
             for (var i = 0; i < stops.length; i++) {
@@ -2852,7 +3010,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 if (prev) {
                     var segM = (idx > prevIdx) ? routeRunMeters(path, prevIdx, idx, tpDist(prev, p))
                         : tpDist(prev, p);
-                    t += segM / vms;
+                    t += segM / vms + hopSec;
                 }
                 prev = p;
                 prevIdx = idx;
@@ -2864,7 +3022,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             }
             list.push({
                 id: q + '#' + list.length, name: v.n, type: v.t, mode: m, learned: learned, spd: spd,
-                wait: wait, waitLearned: !!(info && info.waitLearned),
+                hop: hopSec, dwell: dwellSec, wait: wait, waitLearned: !!(info && info.waitLearned),
                 speedClass: cls, speedN: info ? info.n : 0,
                 keys: keys, pos: pos, cum: cum, path: path
             });
@@ -2891,6 +3049,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 if (info) {
                     if (Math.abs(info.speed - (rt.spd || info.speed)) > 0.05) changed = true;
                     if (Math.abs(info.wait - (rt.wait || info.wait)) > 0.5) changed = true;
+                    if (Math.abs(info.hop - (rt.hop || 0)) > 0.5) changed = true;
                     if (!!info.waitLearned !== !!rt.waitLearned) changed = true;
                 }
             });
@@ -2931,7 +3090,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 var t0 = sec + rt.wait * waitScale + board;
                 if (t0 >= horizonSec) continue;
                 for (var j = i + 1; j < rt.keys.length; j++) {
-                    var ride = rt.cum[j] - rt.cum[i];
+                    // 逐站罚时含终点站停站，但下车那一刻不计这站；每趟车减一次 dwell
+                    var ride = Math.max(0, rt.cum[j] - rt.cum[i] - (rt.dwell || 0));
                     var arr = t0 + ride * rideScale;
                     if (arr > horizonSec) break;
                     touch(rt.keys[j], arr, q, (node.rideSec || 0) + ride,
@@ -3047,6 +3207,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     // 候选剪枝 / 校准样本 / 近失分组 / 远端跳过的统计，写进 __tpDebug 便于核对预算
     var navPruned = 0, navCal = 0, navRefineGroups = 0, navRefineSkipped = 0, navFarSkipped = 0;
     var navRefineLineSkipped = 0, navHubRefined = 0, navMidRefined = 0, navUncalRefined = 0;
+    var navEdgeAudited = 0, navEdgeNames = [];
     var navMidAnchors = 0, navMidRaised = 0, navCalNames = [], navCalSkip = [], navMidNames = [];
     // 速度回填：导航学到的逐线速度在本轮重建线路后，需要一次不带锚点/缩放的预跑，
     // 否则旧 navBias/lineScales（按旧速度反推）会和新速度叠加成双重修正
@@ -3170,9 +3331,12 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         return targetMid;
     }
 
-    /* 从导航方案反算逐线有效速度：乘车段给的是真实运营时间，比自己套均速可靠。
+    /* 从导航方案反算逐线运行速度：乘车段给的是真实运营时间，比自己套均速可靠。
      * 2.0 把 distance/time 放在 segment 上、线路项只有名字与类型；只有单线路段才
      * 能把整段距离/用时归属给那一条线，并行线路段宁可不学。
+     * 同时取 TransitDetails.via_num（途经站数，不含上下车站）→ 区间数 = via_num+1；
+     * 回归时扣掉每站罚时，留下的斜率才是运行速度。via_num 是高德已返回的字段，
+     * 不额外花请求；取不到就跳过这条样本，避免把含停站均速当成运行速度。
      * 模式判定与建图共用 navSegModeKey / tpRailName，并把当前出发时段桶一起存入样本，
      * 供候车按时段估计；火车/步行/出租车不参与逐线学习。 */
     function navLearn(plan, sink) {
@@ -3181,6 +3345,11 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             if (!lines.length) return;
             var segDist = Number(sg.distance) || 0;
             var segSec = Number(sg.transit_time || sg.time) || 0;
+            var tr = sg.transit || sg.bus || {};
+            var viaN = Number(tr.via_num);
+            var segHops = 0;
+            if (isFinite(viaN) && viaN >= 0) segHops = viaN + 1;
+            else if (tr.via_stops && tr.via_stops.length) segHops = tr.via_stops.length + 1;
             var modeKey = navSegModeKey(sg);
             if (modeKey !== 'SUBWAY' && modeKey !== 'BUS') return;
             lines.forEach(function (bl) {
@@ -3189,10 +3358,17 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 var dist = Number(bl.distance) || (lines.length === 1 ? segDist : 0);
                 var sec = Number(bl.time) || Number(bl.duration) || (lines.length === 1 ? segSec : 0);
                 if (!nm || !dist || !sec) return;
-                if (tpLearnLineSpeed(cityKey, mode, nm, dist, sec, departBucket, bl.type)) {
+                // 单线路段：via_num 明确属于这条线。并行线路段没有逐线站数，跳过学习。
+                var hops = segHops;
+                if (lines.length > 1) {
+                    var bn = Number(bl.via_num);
+                    hops = (isFinite(bn) && bn >= 0) ? bn + 1 : 0;
+                }
+                if (!hops) return;
+                if (tpLearnLineSpeed(cityKey, mode, nm, dist, sec, departBucket, bl.type, hops)) {
                     learnedLines++;
                     // 命中缓存的条目也要能回放这批样本，否则热缓存场景每次建圈都重学
-                    if (sink && sink.length < 12) sink.push([nm, mode, dist, sec, bl.type || '']);
+                    if (sink && sink.length < 12) sink.push([nm, mode, dist, sec, bl.type || '', hops]);
                 }
             });
         });
@@ -3507,6 +3683,23 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         return { main: cal.concat(boundaryCal, picked), far: far };
     }
 
+    /* 旧导航缓存样本没有区间数（v5 之前的 v 数组只有 5 项）：按该线平均站间距估算，
+     * 让热缓存样本也能参与新口径回归。站序缓存缺失时返回 0，宁可不学。 */
+    function estNavHops(nm, mode, distM) {
+        var q = lineQuery(mode === 'SUBWAY' ? 'metro' : 'bus', nm);
+        var hit = q ? tpLineCache.get(cityKey + '|' + q) : null;
+        if (!hit || !hit.length) return 0;
+        var stops = (hit[0] && hit[0].s) || [];
+        if (stops.length < 2) return 0;
+        var total = 0;
+        for (var i = 1; i < stops.length; i++) {
+            total += tpDist([stops[i - 1][1], stops[i - 1][2]], [stops[i][1], stops[i][2]]);
+        }
+        var avg = total / (stops.length - 1);
+        if (!(avg > 150)) return 0;
+        return Math.max(1, Math.round(distM / avg));
+    }
+
     /* 缓存命中不是「只剩一个时间」：当初花请求换来的逐线速度样本和方案内锚点一起回放，
      * 否则热缓存场景每建一次圈都要重新花校准样本去学同样的东西。
      * w（最后一段步行）与方案构成无关——都是下车后走到目标，跨圈照常回放：nearMiss
@@ -3515,7 +3708,9 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     function replayNav(e, node) {
         if (!e) return;
         (e.v || []).forEach(function (x) {
-            if (tpLearnLineSpeed(cityKey, x[1], x[0], x[2], x[3], departBucket, x[4])) learnedLines++;
+            var hops = Number(x[5]);
+            if (!(hops >= 1)) hops = estNavHops(x[0], x[1], x[2]);
+            if (tpLearnLineSpeed(cityKey, x[1], x[0], x[2], x[3], departBucket, x[4], hops)) learnedLines++;
         });
         if (isFinite(e.w) && e.w > 0) node.navTail = e.w;
         if (e.q === want && isFinite(e.m) && (!isFinite(node.navMid) || e.m < node.navMid)) node.navMid = e.m;
@@ -3681,7 +3876,9 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         return Math.max(TP_NAV_BIAS_MIN, Math.min(TP_NAV_BIAS_MAX, v));
     }
 
-    /* 从「导航 / 模型」比值反推整体偏差：未能逐个复核的站也要按同一系数收紧。
+    /* 从「导航接驳 / 模型接驳」比值反推整体偏差：未能逐个复核的站也要按同一系数收紧。
+     * 不能用总时间比值——系数只作用在接驳/候车上，乘车段会把它稀释：乘车 30 分钟、
+     * 接驳 20 分钟时，接驳实际慢 50% 只让总比值升到 1.2，乘回接驳仍少 6 分钟。
      * 取 60% 分位而不是最大值，避免个别导航绕路样本把整个圈压得过小；样本不足时
      * 用固定安全余量，导航全失败也不能放任模型原样高估。
      * 地铁/公交的接驳误差量级不同（公交候车与步行更不确定），样本足够时分开取分位；
@@ -3692,9 +3889,13 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             var n = nodes[k];
             if (!navTrusted(n) || !isFinite(n.best) || !isFinite(n.navSec)) return;
             if (n.best < 300 || n.navSec < 60) return;   // 极近站比值噪声大，不参与
-            // 分母是模型到站台的时间，分子也必须用下车时刻，否则最后那段出站步行会
-            // 被当成「接驳/候车偏差」，未复核站的系数随之虚高
-            var r = navArriveSec(n) / n.best;
+            var ride = Math.max(0, n.rideSec || 0);
+            var access = Math.max(0, n.best - ride);
+            // 接驳占比太小（几乎全程在车上）时，比值主要由乘车误差决定，不能当接驳系数
+            if (access < 180) return;
+            // 分母是模型接驳，分子也必须只取接驳：导航到站时刻扣掉模型乘车
+            var r = (navArriveSec(n) - ride) / access;
+            if (!isFinite(r) || r <= 0) return;
             all.push(r);
             if (byKind[n.kind]) byKind[n.kind].push(r);
         });
@@ -3717,11 +3918,11 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     }
 
     /* 第二轮只补「被偏差系数挤出圈、且只超出一点」的站：它们本来在圈外，导航是唯一能把它
-     * 拉回来的依据。已经在圈内的站不占名额——查了只会把圈缩小，解决不了遗漏。
-     * 单线路径按「最后乘坐线路」每组 1 个：线路误差沿整条线高度相关，同线多查边际信息量低。
+     * 拉回来的依据。单线路径按「最后乘坐线路」每组 1 个：线路误差沿整条线高度相关，同线多查边际信息量低。
      * 多线换乘路径单独成组：误差主要来自站内步行（龙阳路这类枢纽 TP_PLATFORM 严重低估），
      * 不能靠单线因子覆盖，另给一层总额上限。方案内锚点已证明超时、模型却说在圈内的站
-     * 再单独补一小批——不查就会原样漏进圈。 */
+     * 再单独补一小批——不查就会原样漏进圈。圈内的站只有「圈边内侧」池会补（每线最靠边的
+     * 一个），目的是修正模型偏快导致的误收，不是找遗漏。 */
     function nearMissCandidates() {
         var margin = Math.max(8 * 60, Math.round(targetSec * 0.2));
         var anchors = {};
@@ -3733,7 +3934,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             var a = anchors[n.via];
             if (!a || n.best > a.best) anchors[n.via] = n;
         });
-        var groups = {}, hubGroups = {}, midDoubt = [], uncalGroups = {}, total = 0;
+        var groups = {}, hubGroups = {}, midDoubt = [], uncalGroups = {}, edgeGroups = {}, total = 0;
         Object.keys(nodes).forEach(function (k) {
             var n = nodes[k];
             if (!kindAllowed(n.kind) || !isFinite(n.best) || n.navSec || n.navNoSol) return;
@@ -3765,6 +3966,12 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 if (n.sure === false && !isFinite(n.navMid)) {
                     var uv = n.via || '';
                     (uncalGroups[uv] || (uncalGroups[uv] = [])).push({ key: k, gap: targetSec - est });
+                }
+                /* 线路速度已校准、模型说在内，但离边界不足 8%：这条线的圈边没有导航
+                 * 锚点，模型偏快时整段会原样留在圈里。每条线取最接近边界的一个补查。 */
+                if (n.sure !== false && !isFinite(n.navMid) && n.via &&
+                        est >= targetSec * TP_NAV_EDGE_AUDIT_NEAR) {
+                    (edgeGroups[n.via] || (edgeGroups[n.via] = [])).push({ key: k, gap: targetSec - est });
                 }
                 return;
             }
@@ -3818,10 +4025,33 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         }
         navUncalRefined = uncalPicked.length;
         out = out.concat(uncalPicked);
+        /* 圈边内侧：每条线最接近边界的那个已校准站。已有同线导航/方案内锚点的站
+         * 在上一轮就设了 navSec/navMid，不会进池；这里只补「模型说在内、其实没人核过」的边。 */
+        var edgeOut = [];
+        Object.keys(edgeGroups).forEach(function (v) {
+            var arr = edgeGroups[v].sort(function (a, b) { return a.gap - b.gap; });
+            if (arr.length) edgeOut.push(arr[0]);
+        });
+        edgeOut.sort(function (a, b) { return a.gap - b.gap; });
+        var edgePicked = [];
+        for (var e = 0; e < edgeOut.length && edgePicked.length < TP_NAV_EDGE_AUDIT_MAX; e++) {
+            if (seen[edgeOut[e].key]) continue;
+            seen[edgeOut[e].key] = 1;
+            edgePicked.push(edgeOut[e]);
+            if (navEdgeNames.length < 20) {
+                navEdgeNames.push(nodes[edgeOut[e].key].name + '/' +
+                    Math.round(nodes[edgeOut[e].key].best / 60) + '/' + (nodes[edgeOut[e].key].via || '-'));
+            }
+        }
+        navEdgeAudited = edgePicked.length;
+        out = out.concat(edgePicked);
         navRefineGroups = Object.keys(groups).length + Object.keys(hubGroups).length;
         out.sort(function (a, b) { return a.gap - b.gap; });
         var picked = out.slice(0, TP_NAV_REFINE_CAP);
-        navRefineSkipped = Math.max(0, total - (picked.length - midPicked.length - uncalPicked.length));
+        var edgeInPicked = 0;
+        edgePicked.forEach(function (x) { if (picked.indexOf(x) >= 0) edgeInPicked++; });
+        navRefineSkipped = Math.max(0, total -
+            (picked.length - midPicked.length - uncalPicked.length - edgeInPicked));
         return picked;
     }
 
@@ -3928,6 +4158,10 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         Object.keys(nodes).forEach(function (k) { if (navTrusted(nodes[k])) anchors++; });
         navAnchors = anchors;
         navPass = 2;
+        /* 第二轮补查（近失/圈边内侧）的样本也要进偏差分位：它们只锚定自己，
+         * 若不分给未复核站，同一片区的相邻站会一个被拉出圈、一个留在圈里
+         * （实测世纪大道 60.5 被核出圈、向城路 64 却因模型偏快留下）。 */
+        computeNavBias();
         // 近失补查完成后才能定逐线因子：它依赖最终一批锚点
         computeLineScales();
         // 偏差在第二遍松弛里统一生效，锚点站仍以导航原始时间为准（touch 在下面覆盖）
@@ -5117,8 +5351,13 @@ function tpAlgoSig() {
     if (_tpAlgoSig !== null) return _tpAlgoSig;
     var src = String(buildTransitPreciseRing) + '|' + String(tpMakeHeap) + '|' +
         String(tpSpeedFit) + '|' + String(tpSpeedWaitFor) + '|' + String(tpLineSpeedInfo) + '|' +
-        String(tpSpeedInfoFromEntry) + '|' + String(tpLineNorm) + '|' + String(tpNameLoose) + '|' +
+        String(tpSpeedInfoFromEntry) + '|' + String(tpSpeedHopSec) + '|' +
+        String(tpSpeedDwellSec) + '|' + String(tpSpeedAdjSamples) + '|' +
+        String(tpWeightedMedian) + '|' +
+        String(tpEntryFitWait) + '|' + String(tpCityWaitPrior) + '|' +
+        String(tpLineNorm) + '|' + String(tpNameLoose) + '|' +
         String(tpRailName) + '|' + String(tpRegionalName) + '|' + String(tpSpeedClass) + '|' +
+        String(tpBusType) + '|' + String(tpBusName) + '|' + String(tpStripTailParens) + '|' +
         String(poiKind) + '|' + String(poiLineNames) + '|' + String(poiAddressText) + '|' +
         String(groupStationPois) + '|' + String(stationGroupKey) + '|' + String(stationDisplayName) + '|' +
         JSON.stringify(TP_NAMED_LINES) + '|' + JSON.stringify(TP_LINE_QUERY_ALIAS) + '|' +
@@ -5129,12 +5368,13 @@ function tpAlgoSig() {
         TP_NAV_REFINE_PER_LINE + '|' + TP_LINE_BIAS_MIN + '|' + TP_LINE_BIAS_MAX + '|' +
         TP_MAX_NAV_LINES + '|' + TP_MAX_BUS_AREA + '|' + TP_BUS_AREA_RATIO + '|' + TP_BUS_AREA_RADIUS + '|' +
         TP_NAV_REFINE_HUB_MAX + '|' + TP_NAV_MID_REFINE_MAX + '|' + TP_NAV_UNCAL_REFINE_MAX + '|' +
+        TP_NAV_EDGE_AUDIT_MAX + '|' + TP_NAV_EDGE_AUDIT_NEAR + '|' +
         TP_MAX_AREA + '|' + TP_MAX_AREA_METRO + '|' + TP_AREA_RADIUS + '|' +
         TP_AREA_RADIUS_SPARSE + '|' + TP_AREA_SPARSE_STATIONS + '|' + TP_METRO_KEYWORD + '|' +
         TP_AREA_DRY_STOP + '|' + TP_AREA_PAGE + '|' +
         TP_AREA_COVER_MIN + '|' + TP_AREA_COVER_PAD + '|' + TP_MAX_METRO_GAPS + '|' +
         TP_NAV_FAR_MARGIN + '|' +
-        TP_NAV_BIAS_MAX + '|' + TP_HORIZON_RATIO + '|' + TP_SPEED.SUBWAY + '|' + TP_SPEED.BUS;
+        TP_NAV_BIAS_MAX + '|' + TP_HORIZON_RATIO;
     var h = 2166136261;
     for (var i = 0; i < src.length; i++) {
         h ^= src.charCodeAt(i);
