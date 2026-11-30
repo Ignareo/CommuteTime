@@ -997,11 +997,15 @@ var TRANSIT_PRECISE_VER = 'tp5';
 var TP_DETOUR = 1.3;                             // 步行绕行系数（直线 → 实际路径）
 var TP_PLATFORM = 60;                            // 换乘进出站/站台步行（秒）
 var TP_XFER_RADIUS = 400;                        // 站间步行换乘的最大直线距离（米）
-/* 站点线路表区域检索：一次 PlaceSearch 最多回 pageSize 条 POI，而地铁站 POI 里八成是
- * 「X号口」「出入口」。实测陆家浜路周边 420m 只回 8 条、全是同一个站的出入口，即一次
- * 请求实际只覆盖 1 个站；放到 1200m + pageSize 50 后同一次请求能覆盖 5~7 个站。覆盖判断
- * 用「实际返回的最远距离」而不是查询半径，避免「以为查过了」把整片站点漏掉。 */
-var TP_AREA_RADIUS = 1200;                       // 站点线路表区域检索半径（米）
+/* 站点线路表区域检索：一次 PlaceSearch 最多回 pageSize 条 POI，而空关键字 + 150500 的
+ * 结果里八成是「X号口」「出入口」。实测 JS API 的 children=1 并不会把出入口聚合掉，
+ * 但 keyword 设为「地铁站」只返回父站（人民广场(地铁站) 等），每条结果都带完整线路表。
+ * 半径按起点密度自适应：密集区 2000m，稀疏区 3000m；覆盖仍按实际最远距离计算。 */
+var TP_AREA_RADIUS = 2000;                       // 站点线路表区域检索半径（密集区，米）
+var TP_AREA_RADIUS_SPARSE = 3000;                // 起点附近地铁站稀疏时的检索半径（米）
+var TP_AREA_SPARSE_STATIONS = 5;                 // 起点步行范围内唯一地铁站少于此数视为稀疏
+var TP_METRO_KEYWORD = '地铁站';                  // 只召回父站，避开出入口 POI
+var TP_AREA_DRY_STOP = 4;                        // 地铁圈连续多少次区域检索没带出新线路就停止补查
 var TP_AREA_PAGE = 50;                           // PlaceSearch 单页条数（JSAPI 2.0 支持 50）
 var TP_AREA_COVER_MIN = 500;                     // 覆盖半径下限：返回 1~2 条时别几百米就重查一遍
 var TP_AREA_COVER_PAD = 200;                     // 覆盖半径在实际最远站之外留的缓冲（米）
@@ -2120,10 +2124,21 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     // 单页最多 50 条，起点错开百来米就会拿到不同线路集；实际翻不翻页由「满页 + 本页
     // 带出新线路」动态决定（实测市区 1.4km 内 70 个公交站两页即可覆盖）。
     var nearRadius = Math.max(300, Math.min(1400, Math.round(targetSec * walkMs / TP_DETOUR * 0.92)));
-    var nearQueries = want === 'SUBWAY' ? [{ type: '150500', pages: 1 }]
-        : (want === 'BUS' ? [{ type: '150700', pages: 4 }]
-            : [{ type: '150500', pages: 1 }, { type: '150700', pages: 4 }]);
+    /* 地铁查询用 keyword=「地铁站」：只召回父站，避免 50 条结果被「X号口」占满。
+     * 公交站没有这个问题，保持空关键字、最多四页。 */
+    var nearQueries = want === 'SUBWAY'
+        ? [{ type: '150500', keyword: TP_METRO_KEYWORD, pages: 1 }]
+        : (want === 'BUS'
+            ? [{ type: '150700', keyword: '', pages: 4 }]
+            : [{ type: '150500', keyword: TP_METRO_KEYWORD, pages: 1 },
+                { type: '150700', keyword: '', pages: 4 }]);
     var nearPois = [], nearOk = 0, nearLineSeen = {}, nearStationSeen = {}, nearPages = 0;
+    // 周边检索的诊断：每次请求带回多少 POI/新站、满页几次，用来判断半径与关键字召回是否有效
+    var nearStats = { fetch: 0, area: 0, busArea: 0, pois: 0, newStations: 0, fullPages: 0 };
+    // 地铁区域检索连续没有新线路的计数：达到阈值就停止补查，避免为已饱和的线网反复花配额
+    var areaDry = 0;
+    // 地铁站稀疏时放大区域检索半径；startExpansion 里按起点实际站数决定
+    var areaRadius = TP_AREA_RADIUS;
     var ucRejected = [];   // 本轮被在建/规划/线路名不匹配过滤掉的线路（诊断用）
     var estMax = 0;
 
@@ -2135,6 +2150,11 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             // 出发时段：pin 为空表示按调用时刻规划，否则导航查询都钉在该时刻
             depart: { bucket: departBucket, pin: departPin || '', tag: departTag },
             nearRadius: Math.round(nearRadius), pois: nearPois.length, nearPages: nearPages,
+            nearStats: {
+                fetch: nearStats.fetch, area: nearStats.area, busArea: nearStats.busArea,
+                pois: nearStats.pois, newStations: nearStats.newStations, fullPages: nearStats.fullPages,
+                dry: areaDry, areaRadius: Math.round(areaRadius)
+            },
             nodes: Object.keys(nodes).length, calls: calls, areaUsed: areaUsed,
             remotePicked: remotePicked, busRescuePicked: busRescuePicked,
             busArea: { used: busAreaUsed, cap: busAreaCap, lines: lineBusRescue },
@@ -2334,25 +2354,37 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     }
 
     /* 一次站点线路表区域检索；首遍与远端补查共用，结果写回站点线路后回调。
-     * type 缺省查地铁站；公交补线传 150700 并走独立预算——公交站太多，共用地铁额度会把它挤光。
+     * type 缺省查地铁站，并用 keyword=「地铁站」只召回父站（出入口会占满 50 条名额）；
+     * 公交补线传 150700 并走独立预算——公交站太多，共用地铁额度会把它挤光。
      * radius 可选：公交补查用一个街区的大半径，一次吸收整片站点的线路名。 */
     function areaLookup(n0, label, cb, type, radius) {
         var isBus = type === '150700';
         if (isBus) busAreaUsed++; else areaUsed++;
         calls++;
+        if (isBus) nearStats.busArea++; else nearStats.area++;
         report(label);
-        var rad = radius || TP_AREA_RADIUS;
-        var ps = new AMap.PlaceSearch({ type: type || '150500', pageSize: TP_AREA_PAGE, pageIndex: 1, extensions: 'all' });
+        var rad = radius || (isBus ? TP_AREA_RADIUS : areaRadius);
+        var ps = new AMap.PlaceSearch({
+            type: type || '150500',
+            pageSize: TP_AREA_PAGE, pageIndex: 1, extensions: 'all'
+        });
         amapRequest('站点线路', {
-            run: function (c2) { ps.searchNearBy('', [n0.lng, n0.lat], rad, c2); },
+            run: function (c2) { ps.searchNearBy(isBus ? '' : TP_METRO_KEYWORD, [n0.lng, n0.lat], rad, c2); },
             isSuccess: function (s, r) { return s === 'complete' && !!(r && r.poiList && r.poiList.pois); },
             onDone: function (st, result) {
                 if (aborted()) { terminate(true); return; }
                 var pois = (st === 'success' && result.poiList && result.poiList.pois) || [];
+                var beforeNodes = Object.keys(nodes).length;
                 var fresh = pois.length ? absorbPois(pois) : 0;
+                if (!isBus && st === 'success' && pois.length) {
+                    areaDry = fresh > 0 ? 0 : areaDry + 1;
+                }
+                nearStats.pois += pois.length;
+                if (pois.length >= TP_AREA_PAGE) nearStats.fullPages++;
+                nearStats.newStations += Math.max(0, Object.keys(nodes).length - beforeNodes);
                 /* 覆盖半径按实际返回的最后一条 POI 距离算：结果按距离排序，前 N 条就覆盖到
                  * 第 N 条；没触到 pageSize 上限时最远一条之外已无站点。若直接写查询半径，
-                 * 420m 只回 8 条出入口的那次也会被当成「1200m 已查」，后续中心全被跳过。 */
+                 * 只回几条出入口的那次也会被当成「2000m 已查」，后续中心全被跳过。 */
                 if (!isBus && pois.length) {
                     var last = 0;
                     pois.forEach(function (p) {
@@ -2360,10 +2392,12 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                         if (isFinite(d) && d > last) last = d;
                     });
                     /* 触到 pageSize 上限说明结果被截断：last 只是第 50 条的距离，它之外
-                     * 还有没返回的站，覆盖半径要往回收（否则会把没查过的站算成已覆盖）。 */
+                     * 还有没返回的站，覆盖半径要往回收（否则会把没查过的站算成已覆盖）。
+                     * 未满页则说明半径内的地铁父站已全部返回，可以按查询半径记覆盖；
+                     * 留 10% 余量，避免关键词/边界站漏检时把整片区域误判成已查。 */
                     var cover = (pois.length >= TP_AREA_PAGE)
                         ? last * 0.7
-                        : last + TP_AREA_COVER_PAD;
+                        : Math.max(last + TP_AREA_COVER_PAD, rad * 0.9);
                     /* 这一片没带出任何新线路，说明线路表在这里已经饱和：放大覆盖半径，
                      * 省掉相邻中心的重复查询。前提是范围内已没有线路表未知的地铁站。 */
                     if (!fresh && !hasUnknownMetroNear([n0.lng, n0.lat], rad)) {
@@ -2402,14 +2436,14 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         var byKind = { bus: [], metro: [] };
         pois.forEach(function (p) {
             if (!p || !p.location) return;
-            var kind = String(p.type || '').indexOf('地铁') >= 0 ? 'metro' : 'bus';
+            var kind = poiKind(p);
             if (!kindAllowed(kind)) return;
             byKind[kind].push(p);
         });
-        // 地铁站 POI 的 address 会写「(在建)20号线一期东段」：先把这类线标记下来，
+        // 地铁站 POI 的 address（含子 POI）会写「(在建)20号线一期东段」：先把这类线标记下来，
         // LineSearch 即使把在建线路当普通线路返回，也会被 tpFilterLineVariants 拦掉。
         byKind.metro.forEach(function (p) {
-            var addr = String((p && p.address) || '');
+            var addr = poiAddressText(p);
             if (!/在建|规划|拟建|暂缓|未开通/.test(addr)) return;
             // 连同「一期东段/二期」一起捕获，交给 tpUcKey 区分整条线与分期段
             var re = /(?:在建|规划|拟建|暂缓|未开通)([^;；,，、|/]+)/g;
@@ -2707,7 +2741,9 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             if (!node.known) {
                 // 只有地铁站值得再查一次线路表（换乘骨架）；公交站只扩已由 POI 给出的线路，
                 // 否则每坐一条公交线就会带出几十个待查站，配额瞬间打满。
-                if (node.kind !== 'metro' || areaUsed >= firstAreaCap || areaCovered(node)) {
+                // 地铁圈连续多次区域检索都没带出新线路，说明线网已饱和，不再花配额确认。
+                if (node.kind !== 'metro' || areaUsed >= firstAreaCap || areaCovered(node) ||
+                    (want === 'SUBWAY' && areaDry >= TP_AREA_DRY_STOP)) {
                     node.known = true;
                     expand(node, item.sec);
                     return;
@@ -3679,7 +3715,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         var i = 0;
         function next() {
             if (aborted()) { terminate(true); return; }
-            while (i < cands.length && areaUsed < areaCap) {
+            while (i < cands.length && areaUsed < areaCap &&
+                !(want === 'SUBWAY' && areaDry >= TP_AREA_DRY_STOP)) {
                 var n = nodes[cands[i++].key];
                 if (!n || n.areaTried || areaCovered(n)) continue;
                 remotePicked.push(n.name + '/' + Math.round(n.best / 60));
@@ -4013,7 +4050,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     function noteNearLines(list) {
         var fresh = 0;
         (list || []).forEach(function (p) {
-            splitStationLines(p && p.address).forEach(function (ln) {
+            poiLineNames(p).forEach(function (ln) {
                 var k = String(ln).replace(/\s+/g, '');
                 if (!k || nearLineSeen[k]) return;
                 nearLineSeen[k] = 1;
@@ -4024,9 +4061,13 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     }
     function noteNearStations(list, type) {
         var fresh = 0;
+        var kind = type === '150700' ? 'bus' : 'metro';
         (list || []).forEach(function (p) {
-            var k = type + '|' + String((p && p.name) || '').replace(/\s+/g, '');
-            if (k === type + '|' || nearStationSeen[k]) return;
+            var nm = String((p && p.name) || '').replace(/\s+/g, '');
+            if (!nm) return;
+            // 按「站名组」去重：children 没生效时，同一站的多个出入口不应各算一个新站
+            var k = stationGroupKey(kind, nm);
+            if (nearStationSeen[k]) return;
             nearStationSeen[k] = 1;
             fresh++;
         });
@@ -4039,22 +4080,28 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         var q = nearQueries[qi];
         calls++;
         nearPages++;
-        var ps = new AMap.PlaceSearch({ type: q.type, pageSize: TP_AREA_PAGE, pageIndex: page, extensions: 'all' });
+        nearStats.fetch++;
+        var ps = new AMap.PlaceSearch({
+            type: q.type, pageSize: TP_AREA_PAGE, pageIndex: page, extensions: 'all'
+        });
         amapRequest('附近站点', {
-            run: function (cb) { ps.searchNearBy('', origin, nearRadius, cb); },
+            run: function (cb) { ps.searchNearBy(q.keyword || '', origin, nearRadius, cb); },
             isSuccess: function (s, r) { return s === 'complete' && !!(r && r.poiList && r.poiList.pois); },
             onDone: function (st, result) {
                 if (aborted()) { terminate(true); return; }
                 var list = st === 'success' ? ((result.poiList && result.poiList.pois) || []) : [];
                 if (st === 'success') nearOk++;
                 nearPois = nearPois.concat(list);
+                nearStats.pois += list.length;
+                if (list.length >= TP_AREA_PAGE) nearStats.fullPages++;
                 var fresh = st === 'success' ? noteNearLines(list) : 0;
                 var freshSt = st === 'success' ? noteNearStations(list, q.type) : 0;
+                nearStats.newStations += freshSt;
                 /* 翻页判据：满页（还有更多）且未到上限；公交再要求本页确实带出新线路或
-                 * 新站名（两者都没有说明这页纯属重复）。地铁站固定单页（地铁站少，
-                 * 多页只会翻出入口）。 */
+                 * 新站名（两者都没有说明这页纯属重复）。地铁站固定单页——步行半径内的
+                 * 父站一次基本取全，多翻只会重复同一批站。 */
                 var more = list.length >= TP_AREA_PAGE && page < q.pages &&
-                    (q.type === '150500' ? false : (fresh > 0 || freshSt > 0));
+                    (q.type === '150700' ? (fresh > 0 || freshSt > 0) : false);
                 if (more) { fetchNear(qi, page + 1); return; }
                 fetchNear(qi + 1, 1);
             }
@@ -4082,6 +4129,17 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         areaCenters.push({ lng: origin[0], lat: origin[1], r: Math.round(nearRadius * 0.7) });
         resolveCityFromPois(nearPois);
         absorbPois(nearPois);
+        /* 起点附近地铁站稀疏时，2000m 的常规半径可能只覆盖一两个站；
+         * 这时放大到 3000m，让一次区域检索能带回更多独立站点。密集区维持 2000m，
+         * 避免把大量远端站点和线路拉进图里。 */
+        areaRadius = TP_AREA_RADIUS;
+        if (want !== 'BUS') {
+            var metroCount = 0;
+            Object.keys(nodes).forEach(function (k) {
+                if (nodes[k].kind === 'metro') metroCount++;
+            });
+            if (metroCount < TP_AREA_SPARSE_STATIONS) areaRadius = TP_AREA_RADIUS_SPARSE;
+        }
         var seeded = seedNodes();
         if (!seeded) {
             terminate(false, nearPois.length
@@ -4776,6 +4834,8 @@ function tpAlgoSig() {
         String(tpSpeedFit) + '|' + String(tpSpeedWaitFor) + '|' + String(tpLineSpeedInfo) + '|' +
         String(tpSpeedInfoFromEntry) + '|' + String(tpLineNorm) + '|' +
         String(tpRailName) + '|' + String(tpRegionalName) + '|' + String(tpSpeedClass) + '|' +
+        String(poiKind) + '|' + String(poiLineNames) + '|' + String(poiAddressText) + '|' +
+        String(groupStationPois) + '|' + String(stationGroupKey) + '|' + String(stationDisplayName) + '|' +
         JSON.stringify(TP_NAMED_LINES) + '|' +
         String(tpFilterLineVariants) + '|' + String(tpUcKey) + '|' + String(tpUcPhaseBlocked) + '|' +
         JSON.stringify(TP_SPEED_SPEC) + '|' + TP_SPEED_VER + '|' +
@@ -4783,7 +4843,9 @@ function tpAlgoSig() {
         TP_NAV_REFINE_PER_LINE + '|' + TP_LINE_BIAS_MIN + '|' + TP_LINE_BIAS_MAX + '|' +
         TP_MAX_NAV_LINES + '|' + TP_MAX_BUS_AREA + '|' + TP_BUS_AREA_RATIO + '|' + TP_BUS_AREA_RADIUS + '|' +
         TP_NAV_REFINE_HUB_MAX + '|' + TP_NAV_MID_REFINE_MAX + '|' + TP_NAV_UNCAL_REFINE_MAX + '|' +
-        TP_MAX_AREA + '|' + TP_MAX_AREA_METRO + '|' + TP_AREA_RADIUS + '|' + TP_AREA_PAGE + '|' +
+        TP_MAX_AREA + '|' + TP_MAX_AREA_METRO + '|' + TP_AREA_RADIUS + '|' +
+        TP_AREA_RADIUS_SPARSE + '|' + TP_AREA_SPARSE_STATIONS + '|' + TP_METRO_KEYWORD + '|' +
+        TP_AREA_DRY_STOP + '|' + TP_AREA_PAGE + '|' +
         TP_AREA_COVER_MIN + '|' + TP_AREA_COVER_PAD + '|' + TP_MAX_METRO_GAPS + '|' +
         TP_NAV_FAR_MARGIN + '|' +
         TP_NAV_BIAS_MAX + '|' + TP_HORIZON_RATIO + '|' + TP_SPEED.SUBWAY + '|' + TP_SPEED.BUS;
@@ -6373,11 +6435,42 @@ function splitStationLines(addr) {
     return String(addr).split(/[;；,，、|/]/).map(function (s) { return s.trim(); }).filter(looksLikeLineName);
 }
 
+/* children=1 时地铁出入口会挂在父站下面，线路名可能只写在子 POI 的 address 上。
+ * 父站与子站都要读，否则父站会被当成「没有线路」再花一次周边搜索。 */
+function poiLineNames(p) {
+    var out = [];
+    function take(x) {
+        if (!x) return;
+        splitStationLines(x.address).forEach(function (ln) { out.push(ln); });
+        if (Array.isArray(x.children)) x.children.forEach(take);
+    }
+    take(p);
+    return out;
+}
+/* 在建/规划标记也可能写在子 POI 上，判断时不能只看父站 address */
+function poiAddressText(p) {
+    var parts = [];
+    function take(x) {
+        if (!x) return;
+        if (x.address) parts.push(String(x.address));
+        if (Array.isArray(x.children)) x.children.forEach(take);
+    }
+    take(p);
+    return parts.join(';');
+}
+/* 类型码 1505xx 都是地铁站/出入口；只看 type 文本会漏掉「出入口」这类没有「地铁」字样的 POI */
+function poiKind(p) {
+    var tc = String((p && p.typecode) || '');
+    return (tc.indexOf('1505') === 0 || String((p && p.type) || '').indexOf('地铁') >= 0) ? 'metro' : 'bus';
+}
+
 function stationGroupKey(kind, rawName) {
     var n = String(rawName || '').replace(/\s+/g, '');
     if (kind === 'metro') {
         n = n.replace(/[（(]地铁站[)）]/g, '');
         n = n.replace(/地铁站.*$/, '');
+        // children 不可用或返回平铺结果时，把「人民广场1号口/出入口」并回「人民广场」
+        n = n.replace(/(\d+号口|出入口).*$/, '');
     } else {
         n = n.replace(/[（(]公交站[)）]/g, '');
     }
@@ -6389,6 +6482,7 @@ function stationDisplayName(kind, rawName) {
     if (kind === 'metro') {
         n = n.replace(/[（(]地铁站[)）]/g, '');
         n = n.replace(/地铁站.*$/, '');
+        n = n.replace(/(\d+号口|出入口).*$/, '');
         return n;
     }
     return n.replace(/[（(]公交站[)）]/g, '');
@@ -6410,7 +6504,7 @@ function groupStationPois(pois, kind) {
         // 同名站点（如地铁多个出入口、路口两侧公交站）合并；取最近的一个作为步行目标
         var dist = (p.distance != null && isFinite(p.distance)) ? p.distance : Infinity;
         if (dist < g.distance) { g.distance = dist; g.location = p.location; }
-        splitStationLines(p.address).forEach(function (ln) {
+        poiLineNames(p).forEach(function (ln) {
             if (g._seen[ln]) return;
             g._seen[ln] = true;
             g.lineNames.push(ln);
