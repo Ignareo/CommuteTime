@@ -25,10 +25,10 @@
 
 ## 阶段 3：支线里程（P0-4）
 
-- [ ] `nearestOnPath` 返回 `{idx, along, off}`
-- [ ] `routeRunMeters` 改为 `|along_j − along_i| + off_i + off_j`
-- [ ] 复跑 `/tmp/test_path2.js`：A→D、D→C 均约 4437m
-- [ ] 提交：`fix: 支线站区间里程按沿线投影累计，避免低估`
+- [x] `nearestOnPath` 返回 `{idx, along, off}`
+- [x] `routeRunMeters` 改为 `|along_j − along_i| + off_i + off_j`
+- [x] 复跑 `/tmp/test_path2.js`：A→D、D→C 均约 4437m
+- [x] 提交：`fix: 支线站区间里程按沿线投影累计，避免低估`
 
 ## 阶段 4：缓存与请求健壮性（P1-1～P1-5）
 

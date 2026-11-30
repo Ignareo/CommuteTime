@@ -3149,18 +3149,18 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             var hopSec = info ? info.hop : spec.hop;
             var dwellSec = tpSpeedDwellSec(cls);
             var vms = spd * 1000 / 3600;
-            var keys = [], pos = [], cum = [], t = 0, prev = null, prevIdx = -1;
+            var keys = [], pos = [], cum = [], t = 0, prev = null, prevNp = null;
             for (var i = 0; i < stops.length; i++) {
                 var st = stops[i];
                 var p = [st[1], st[2]];
-                var idx = (path && path.length >= 2) ? nearestOnPath(path, p) : -1;
+                var np = (path && path.length >= 2) ? nearestOnPath(path, p) : null;
                 if (prev) {
-                    var segM = (idx > prevIdx) ? routeRunMeters(path, prevIdx, idx, tpDist(prev, p))
+                    var segM = (np && prevNp) ? routeRunMeters(path, prevNp, np, tpDist(prev, p))
                         : tpDist(prev, p);
                     t += segM / vms + hopSec;
                 }
                 prev = p;
-                prevIdx = idx;
+                prevNp = np;
                 var nd = registerNode(m === 'SUBWAY' ? 'metro' : 'bus', st[0], p[0], p[1]);
                 if (nd) addLineTo(nd, q);
                 keys.push(nd ? nd.key : null);
@@ -4661,20 +4661,41 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     }
 
     function nearestOnPath(path, pt) {
-        var best = -1, bd = Infinity;
-        for (var i = 0; i < path.length; i++) {
-            var d = Math.pow(path[i][0] - pt[0], 2) + Math.pow(path[i][1] - pt[1], 2);
-            if (d < bd) { bd = d; best = i; }
+        if (!path || !path.length) return { idx: -1, along: 0, off: 0 };
+        if (path.length === 1) return { idx: 0, along: 0, off: tpDist(path[0], pt) };
+        /* 返回 {idx, along, off}：idx 为最近线段的起点，along 为该段起点的沿线累计
+         * 里程，off 为点到线段的垂距（投影落在端点外时取端点距离）。支线站不在主线
+         * 折线上时，off 就是「主线投影 → 支线站」的折返距离，不能只用顶点索引差。 */
+        var best = { idx: 0, along: 0, off: Infinity }, cum = 0;
+        for (var i = 0; i < path.length - 1; i++) {
+            var a = path[i], b = path[i + 1];
+            var seg = tpDist(a, b);
+            var lat = (a[1] + b[1]) * Math.PI / 360;
+            var kx = 111320 * Math.cos(lat), ky = 110540;
+            var ax = (a[0] - pt[0]) * kx, ay = (a[1] - pt[1]) * ky;
+            var bx = (b[0] - pt[0]) * kx, by = (b[1] - pt[1]) * ky;
+            var dx = bx - ax, dy = by - ay;
+            var l2 = dx * dx + dy * dy;
+            var t = l2 > 0 ? -(ax * dx + ay * dy) / l2 : 0;
+            t = Math.max(0, Math.min(1, t));
+            var dx0 = ax + t * dx, dy0 = ay + t * dy;
+            var off = Math.sqrt(dx0 * dx0 + dy0 * dy0);
+            if (off < best.off) best = { idx: i, along: cum + seg * t, off: off };
+            cum += seg;
         }
         return best;
     }
 
     /* 按线路折线累计两站之间的实际里程。站点直线相连会低估弯折线路（尤其过江、绕行段），
-     * 同样的均速算下来时间偏短，整圈向外多扩一两站；折线缺失或站序对不上才退回直线。 */
-    function routeRunMeters(path, ia, ib, fallback) {
-        if (!path || path.length < 2 || ia < 0 || ib <= ia) return fallback;
-        var sum = 0;
-        for (var i = ia; i < ib; i++) sum += tpDist(path[i], path[i + 1]);
+     * 同样的均速算下来时间偏短，整圈向外多扩一两站；折线缺失或站序对不上才退回直线。
+     * 支线站不在折线上：区间里程 = 沿线投影差 + 两端偏离折线的折返距离，
+     * 不能只用顶点索引差（D 在支线上时 A→D 会被算成主线相邻两站）。
+     * 偏离小于 80m 视为坐标噪声，不计折返，避免普通地铁短站距被逐站放大。 */
+    function routeRunMeters(path, a, b, fallback) {
+        if (!path || path.length < 2 || !a || !b || a.idx < 0 || b.idx < 0) return fallback;
+        var offA = a.off > 80 ? a.off : 0;
+        var offB = b.off > 80 ? b.off : 0;
+        var sum = Math.abs(b.along - a.along) + offA + offB;
         return sum > 0 ? sum : fallback;
     }
 
