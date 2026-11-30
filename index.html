@@ -277,6 +277,11 @@
                     <input type="number" id="stationWalkMax" min="120" max="2000" step="50" style="flex:0 0 76px"> 米
                 </label>
             </div>
+            <div class="row" id="extraLineRow" style="margin-top:6px;display:none">
+                <input type="text" id="extraLineInput" placeholder="补充线路，如 成都:S3资阳线" style="flex:1 1 100px" title="实时圈补查编号线以外的小众线路：填「城市:线路名」；线路名查不到时用「城市:线路名=查询名」指定 LineSearch 请求串。仅对新建/刷新的圈生效，已有圈不自动重算。">
+                <button id="extraLineBtn" class="ghost" style="flex:0 0 auto" title="加入这条线路">＋</button>
+            </div>
+            <div class="hint" id="extraLineList" style="display:none"></div>
             <div class="row" id="departRow" style="margin-top:6px;display:none">
                 <label style="flex:1 1 auto;font-size:12px;color:#374151;display:flex;align-items:center;gap:4px" title="实时线网圈的出发时段。选「现在出发」按调用时刻规划；选固定时段或自定义时刻则用换乘接口的出发时间参数（leaveAt）钉在该时刻，可精确到分钟。改动仅对新建或刷新的圈生效，已有圈不自动重算。">
                     出发时段
@@ -1013,18 +1018,239 @@ var TP_AREA_COVER_PAD = 200;                     // 覆盖半径在实际最远�
 var TP_SPEED = { SUBWAY: 35, BUS: 12 };
 /* 非编号轨道线无法按编号枚举，站点地址也不一定覆盖（浦江线只在 8 号线终点沈杜公路
  * 换乘，区域检索未必撒到那里）。按城市列出已知专名线路，每圈补查一次；命中 30 天
- * 线路缓存后不耗额度。未收录城市/线路不受影响。
+ * 线路缓存后不耗额度。线路表有三层来源，后者覆盖前者的同名条目：
+ *   1. 页面内置兜底（浦江线/市域机场线），special-lines.json 缺失时也能用；
+ *   2. special-lines.json —— tools/fetch_metroman_lines.py 从 metroman.cn 抓取全国
+ *      48 个城市页生成的专名线路（亦庄线/昌平线/S1线/有轨电车/APM/云巴/S 线…）；
+ *   3. 用户在「补充线路」输入框里加的本机条目（localStorage），同名可覆盖查询名。
+ * 名字与 LineSearch 请求串不一致的条目带 query（成都 S3资阳线 → 资阳线、
+ * 温州/台州/贵阳 S1线 → S1、上海市域机场线 → 机场线）；缓存键与线路键仍用规范名。
+ * 未开通的嘉闵线等不要提前收录——查不到会每圈白花一次请求。
  * 市域机场线（上海轨道交通市域线机场联络线）在站点地址与导航里写作「市域机场线」，
- * 但 LineSearch 只认短名「机场线」（用全名查返回 no_data），实际请求串走
- * TP_LINE_QUERY_ALIAS，缓存键与线路键仍用规范名；
- * 未开通的嘉闵线等不要提前收录——查不到会每圈白花一次请求，开通后车站地址/导航里
- * 的「市域」前缀会被通用识别。 */
-var TP_NAMED_LINES = { '上海': ['浦江线', '市域机场线'] };
-/* 高德 LineSearch 只认短名「机场线」：查「市域机场线」「机场联络线」「市域机场」
- * 全部返回 no_data，查「机场线」才给出「市域机场线(虹桥2号航站楼--浦东1号2号航站楼)」
- * 等变体（含 7 个站序与折线）。别名只替换实际请求串，缓存键/线路键仍用规范名，
+ * 但 LineSearch 只认短名「机场线」（用全名查返回 no_data），别名只替换实际请求串，
  * 站点 address 与导航里的「市域机场线」才能落到同一条线上。 */
+var TP_NAMED_LINES = { '上海': ['浦江线', '市域机场线'] };
 var TP_LINE_QUERY_ALIAS = { '市域机场线': '机场线', '机场联络线': '机场线' };
+
+/* 城市名归一：站点 POI 的 cityname 会带「市/特别行政区/自治州」，线路表按简称建键 */
+function tpCityNorm(city) {
+    return String(city || '').replace(/\s+/g, '')
+        .replace(/(特别行政区|自治州|地区|市|盟|自治县|县)$/, '');
+}
+/* 专名线路名归一：只用于「站点地址 / 线路表 / 输入框」互认，不参与速度键，所以
+ * 可以比 tpLineNorm 更宽松——去掉任意位置的「地铁/轨道交通」（佛山地铁2号线 ↔
+ * 佛山2号线）、方向后缀（(莘庄--富锦路)）与分期段（(二期)），其余括号只当写法差异：
+ * S3(资阳)线 ↔ S3资阳线、有轨电车蓉2号线(支线) ↔ …支线。 */
+function tpNameLoose(name) {
+    return String(name || '').replace(/\s+/g, '')
+        .replace(/地铁|轨道交通/g, '')
+        .replace(/[（(][^（）()]*(?:--|—|～|~|至)[^（）()]*[）)]/g, '')
+        .replace(/[（(](?:一期|二期|三期|四期|五期|[^（）()]*段)[）)]/g, '')
+        .replace(/[（）()]/g, '');
+}
+/* 去掉结尾的括号组（支持嵌套）：「18号线(莘庄--富锦路)」
+ * 「地铁3号线(成都医学院(新都校区)--双流西站)」都要剥掉；
+ * 「S3(资阳)线」这种括号在名字中间的写法必须保留。 */
+function tpStripTailParens(name) {
+    var t = String(name || '');
+    for (;;) {
+        var last = t.charAt(t.length - 1);
+        if (last !== ')' && last !== '）') break;
+        var depth = 0, open = -1;
+        for (var i = t.length - 1; i >= 0; i--) {
+            var ch = t.charAt(i);
+            if (ch === ')' || ch === '）') depth++;
+            else if (ch === '(' || ch === '（') {
+                depth--;
+                if (depth === 0) { open = i; break; }
+            }
+        }
+        if (open < 0) break;
+        t = t.slice(0, open);
+    }
+    return t;
+}
+var TP_SPECIAL_CITY = {};                       // 城市 → [{n: 规范名, q: 查询名, a: 别名, ks: 归一键}]
+var TP_EXTRA_LINES_KEY = 'house_tool_extra_lines';
+var TP_EXTRA_LINES = loadJson(TP_EXTRA_LINES_KEY, []);
+if (!Array.isArray(TP_EXTRA_LINES)) TP_EXTRA_LINES = [];
+// localStorage 可能被手改/旧版本写坏：只保留形状完整的条目
+TP_EXTRA_LINES = TP_EXTRA_LINES.filter(function (e) { return e && e.c && e.n; });
+var TP_SPECIAL_BUNDLE = null;
+
+function tpSpecialAdd(city, name, query, alias) {
+    var c = tpCityNorm(city);
+    var n = String(name || '').replace(/\s+/g, '');
+    if (!c || !n) return;
+    var list = TP_SPECIAL_CITY[c] || (TP_SPECIAL_CITY[c] = []);
+    var e = null;
+    for (var i = 0; i < list.length; i++) { if (list[i].n === n) { e = list[i]; break; } }
+    if (!e) { e = { n: n, q: '', a: '' }; list.push(e); }
+    if (query) e.q = String(query).replace(/\s+/g, '');
+    if (alias) e.a = String(alias).replace(/\s+/g, '');
+    e.ks = [];
+    [e.n, e.a, e.q].forEach(function (x) {
+        var k = tpNameLoose(x);
+        if (k && e.ks.indexOf(k) < 0) e.ks.push(k);
+    });
+}
+/* 三层合并成最终表；TP_NAMED_LINES 仍是「城市 → 规范名数组」，建圈逻辑只认它 */
+function tpRebuildSpecialLines() {
+    TP_SPECIAL_CITY = {};
+    tpSpecialAdd('上海', '浦江线');
+    tpSpecialAdd('上海', '市域机场线', TP_LINE_QUERY_ALIAS['市域机场线'], '机场联络线');
+    if (TP_SPECIAL_BUNDLE && TP_SPECIAL_BUNDLE.cities) {
+        Object.keys(TP_SPECIAL_BUNDLE.cities).forEach(function (c) {
+            (TP_SPECIAL_BUNDLE.cities[c] || []).forEach(function (e) {
+                if (e && e.name) tpSpecialAdd(c, e.name, e.query, e.alias);
+            });
+        });
+    }
+    TP_EXTRA_LINES.forEach(function (e) {
+        if (e && e.c && e.n) tpSpecialAdd(e.c, e.n, e.q, e.a);
+    });
+    TP_NAMED_LINES = {};
+    Object.keys(TP_SPECIAL_CITY).forEach(function (c) {
+        TP_NAMED_LINES[c] = TP_SPECIAL_CITY[c].map(function (e) { return e.n; });
+    });
+    _tpAlgoSig = null;      // 专名表变了，几何签名必须失效（新圈才会带新线路重算）
+    tpRefreshExtraChips();
+}
+function tpSpecialEntry(city, name) {
+    var list = TP_SPECIAL_CITY[tpCityNorm(city)];
+    if (!list) return null;
+    var k = tpNameLoose(name);
+    if (!k) return null;
+    for (var i = 0; i < list.length; i++) {
+        if (list[i].ks && list[i].ks.indexOf(k) >= 0) return list[i];
+    }
+    return null;
+}
+function tpSpecialQuery(city, name) {
+    var e = tpSpecialEntry(city, name);
+    return e && e.q ? e.q : '';
+}
+/* LineSearch 实际请求串：专名表条目的 query 优先，其次是无歧义的全局别名 */
+function tpQueryAlias(city, name) {
+    var q = tpSpecialQuery(city, name);
+    return q || TP_LINE_QUERY_ALIAS[name] || '';
+}
+/* 专名表指纹进 tpAlgoSig：改了表/加了线路，旧几何自动失效 */
+function tpSpecialSig() {
+    var parts = [];
+    Object.keys(TP_SPECIAL_CITY).sort().forEach(function (c) {
+        TP_SPECIAL_CITY[c].forEach(function (e) { parts.push(c + ':' + e.n + '>' + e.q); });
+    });
+    return parts.join(';');
+}
+
+/* ============ 补充线路输入框 ============
+ * 一行「城市:线路名」，城市省略时用当前起点城市；「=查询名」显式指定请求串。
+ * 条目写 localStorage 并进入 tpAlgoSig，只影响新建/刷新的圈（旧圈按保存签名命中）。 */
+function tpCurrentCity() {
+    // 优先取当前选中的起点（跨城时 cityName 可能还是上一次 IP 定位的城市）
+    var sel = document.getElementById('circleCompany');
+    var id = sel && sel.value;
+    if (id && companies[id] && companies[id].city) return companies[id].city;
+    var keys = Object.keys(companies);
+    for (var i = 0; i < keys.length; i++) {
+        if (companies[keys[i]] && companies[keys[i]].city) return companies[keys[i]].city;
+    }
+    return cityName || '';
+}
+function tpParseExtraLine(raw) {
+    var s = String(raw || '').trim();
+    if (!s) return null;
+    var explicit = false, query = '';
+    var eq = s.indexOf('=');
+    if (eq > 0) {
+        query = s.slice(eq + 1).replace(/\s+/g, '');
+        s = s.slice(0, eq).trim();
+        explicit = !!query;
+    }
+    var city = '', name = s;
+    var m = /^([^:：,，]+)[:：,，]\s*(.+)$/.exec(s);
+    if (m) { city = m[1].trim(); name = m[2].trim(); }
+    if (!city) city = tpCurrentCity();
+    if (!city || !name || /[:：]/.test(name)) return null;
+    var e = tpSpecialEntry(city, name);
+    return {
+        c: tpCityNorm(city),
+        n: e ? e.n : name.replace(/\s+/g, ''),
+        q: explicit ? query : (e ? e.q : ''),
+        a: e ? e.a : name.replace(/\s+/g, ''),
+        explicit: explicit
+    };
+}
+function tpAddExtraLine() {
+    var inp = document.getElementById('extraLineInput');
+    if (!inp) return;
+    var e = tpParseExtraLine(inp.value);
+    if (!e) { toast('格式：城市:线路名，如 成都:S3资阳线'); return; }
+    var cur = tpSpecialEntry(e.c, e.n);
+    if (cur && !e.explicit) {
+        toast('「' + e.c + '·' + cur.n + '」已内置，直接建圈即可');
+        inp.value = '';
+        return;
+    }
+    TP_EXTRA_LINES = TP_EXTRA_LINES.filter(function (x) {
+        return !(x && tpCityNorm(x.c) === e.c && String(x.n || '').replace(/\s+/g, '') === e.n);
+    });
+    TP_EXTRA_LINES.push({ c: e.c, n: e.n, q: e.q, a: e.a });
+    saveJson(TP_EXTRA_LINES_KEY, TP_EXTRA_LINES);
+    tpRebuildSpecialLines();
+    inp.value = '';
+    toast('已加入「' + e.c + '·' + e.n + '」' + (e.q ? '（查询名 ' + e.q + '）' : '') + '，新建/刷新圈生效');
+}
+function tpRemoveExtraLine(idx) {
+    if (idx < 0 || idx >= TP_EXTRA_LINES.length) return;
+    var e = TP_EXTRA_LINES[idx];
+    TP_EXTRA_LINES.splice(idx, 1);
+    saveJson(TP_EXTRA_LINES_KEY, TP_EXTRA_LINES);
+    tpRebuildSpecialLines();
+    toast('已移除「' + tpCityNorm(e.c) + '·' + e.n + '」');
+}
+function tpRefreshExtraChips() {
+    var box = document.getElementById('extraLineList');
+    if (!box) return;
+    box.innerHTML = '';
+    if (!TP_EXTRA_LINES.length) { box.style.display = 'none'; return; }
+    box.style.display = '';
+    TP_EXTRA_LINES.forEach(function (e, i) {
+        var sp = document.createElement('span');
+        sp.className = 'chip';
+        sp.style.cssText = 'display:inline-flex;align-items:center;gap:4px;padding:2px 6px;' +
+            'margin:3px 4px 0 0;font-size:11px;border-radius:4px;background:#eef2ff;color:#3730a3';
+        sp.textContent = tpCityNorm(e.c) + '·' + e.n;
+        var x = document.createElement('button');
+        x.textContent = '×';
+        x.title = '移除这条补充线路';
+        x.style.cssText = 'background:none;border:none;padding:0;margin:0;height:auto;' +
+            'line-height:1;font-size:13px;color:#6366f1;cursor:pointer';
+        x.onclick = function () { tpRemoveExtraLine(i); };
+        sp.appendChild(x);
+        box.appendChild(sp);
+    });
+}
+(function initExtraLineInput() {
+    var inp = document.getElementById('extraLineInput');
+    var btn = document.getElementById('extraLineBtn');
+    if (!inp || !btn) return;
+    btn.onclick = tpAddExtraLine;
+    inp.onkeydown = function (e) {
+        if (e.key === 'Enter') { e.preventDefault(); tpAddExtraLine(); }
+    };
+})();
+tpRebuildSpecialLines();
+/* 手抓的线路表随页面部署；file:// 或未部署时静默降级为内置两条 */
+fetch('special-lines.json')
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (data) {
+        if (!data || !data.cities) return;
+        TP_SPECIAL_BUNDLE = data;
+        tpRebuildSpecialLines();
+    })
+    .catch(function () { /* 静默：保持内置表 */ });
 /* 逐线速度学习：Transfer 单线 segment 的 `sg.time` **含等这一班车的候车**——
  * 实测同一段陆家浜路→杨高中路（9号线 7.42km）在 08:00/08:06/18:00 分别是
  * 1020/900/870 秒；差的那 150 秒就是候车。候车是**加性固定开销**（t = d/v + W），
@@ -1295,7 +1521,7 @@ function tpRegionalName(name, type) {
  * 浦江线是胶轮 APM，名字里没有「地铁/轨道」，高德还可能把它标成 BUS；不在这里
  * 显式识别，整条线会被当成公交，在地铁圈里直接丢掉。 */
 function tpRailName(name, type) {
-    return /地铁|轨道|轻轨|单轨|有轨电车|导轨式|磁浮|磁悬浮|浦江线|胶轮|APM/i
+    return /地铁|轨道|轻轨|单轨|有轨电车|导轨式|磁浮|磁悬浮|浦江线|胶轮|APM|云巴|空轨/i
         .test(String(name || '') + String(type || '')) || tpRegionalName(name, type);
 }
 /* 速度制式比建图方式更细：磁浮、市域铁路与轻轨都按轨道建图，但旅速范围完全不同。
@@ -1304,8 +1530,8 @@ function tpRailName(name, type) {
 function tpSpeedClass(mode, name, type) {
     var label = String(name || '') + String(type || '');
     if (/磁浮|磁悬浮/.test(label)) return 'MAGLEV';
-    // 浦江线/APM 胶轮捷运旅速约 30km/h，与轻轨同档，不能套普通地铁 35~120 的范围
-    if (/浦江线|胶轮|APM|有轨电车|轻轨|单轨|导轨式/i.test(label)) return 'LIGHTRAIL';
+    // 浦江线/APM 胶轮捷运、云巴/空轨旅速约 25~30km/h，与轻轨同档，不能套普通地铁 35~120
+    if (/浦江线|胶轮|APM|有轨电车|轻轨|单轨|导轨式|云巴|空轨/i.test(label)) return 'LIGHTRAIL';
     // 市域机场线初期约 89km/h，普通地铁先验 35 会把圈画小
     if (tpRegionalName(name, type)) return 'REGIONAL';
     return mode === 'BUS' ? 'BUS' : 'SUBWAY';
@@ -2483,14 +2709,21 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         /* 编号线（1号线）要加「地铁」前缀；浦江线/磁浮线这类专名线路加前缀反而
          * 查不到，原样查询。已带「地铁/轨道交通」前缀的保持不变。 */
         if (kind === 'metro') {
+            /* 先按专名线路表归一：站点地址里的「S3(资阳)线」「轨道交通浦江线」
+             * 必须落回建圈时用的规范名，否则同一条线会以两个键重复加载。 */
+            var se = tpSpecialEntry(cityKey, nm);
+            if (se) return se.n;
             // 去掉「(二期)」「(莘庄--富锦路)」这类方向和分期后缀，保证与线路缓存同键；
-            // 只剥「名字后面的括号」，别把本身就以括号开头的片段整个吃掉
-            nm = nm.replace(/^(.+?)[（(].*$/, '$1');
+            // 只剥结尾括号组（支持嵌套），不从第一个左括号截断（否则 S3(资阳)线 会变成 S3）
+            nm = tpStripTailParens(nm);
             if (!nm) return '';
+            se = tpSpecialEntry(cityKey, nm);
+            if (se) return se.n;
             // 市域机场线/机场联络线是同一制式线路，统一成站点 address 的写法
             if (tpLineNorm(nm) === '市域机场线') return '市域机场线';
             if (/^(地铁|轨道交通|轨道)/.test(nm)) return nm;
-            return /\d+号线/.test(nm) ? '地铁' + nm : nm;
+            // 有轨电车/云巴/空轨等名字里也有「N号线」，但它们不是地铁，别加地铁前缀
+            return (/\d+号线/.test(nm) && !tpRailName(nm)) ? '地铁' + nm : nm;
         }
         return nm.replace(/[（(].*$/, '');
     }
@@ -2500,6 +2733,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
      * 只拦新请求等于继续沿用错误线网。opts.gap 仅由编号缺口补查传入。 */
     function loadLineVariants(q, cb, opts) {
         var gap = !!(opts && opts.gap);
+        // 专名线路的查询串可能与规范名不同（资阳线、机场线、S1、S4号线…）
+        var alias = tpQueryAlias(cityKey, q);
         var ck = cityKey + '|' + q;
         function noteRejected(f) {
             (f.rejected || []).forEach(function (nm) {
@@ -2524,10 +2759,10 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             run: function (c2) {
                 var ls = new AMap.LineSearch({
                     city: searchCity, extensions: 'all',
-                    // 别名查询（机场线）会带回几十条同词公交，放宽到 50 条保证目标线在首页
-                    pageSize: TP_LINE_QUERY_ALIAS[q] ? TP_AREA_PAGE : 20, pageIndex: 1
+                    // 别名查询（机场线/S1）会带回几十条同词公交，放宽到 50 条保证目标线在首页
+                    pageSize: (alias && alias !== q) ? TP_AREA_PAGE : 20, pageIndex: 1
                 });
-                ls.search(TP_LINE_QUERY_ALIAS[q] || q, c2);
+                ls.search(alias || q, c2);
             },
             isSuccess: function (s, r) { return s === 'complete' && !!(r && r.lineInfo && r.lineInfo.length); },
             onDone: function (st, result) {
@@ -2554,10 +2789,12 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 var f = tpFilterLineVariants(cityKey, q, out, gap, true);
                 noteRejected(f);
                 /* 别名查询会带回同名片段的一堆公交线（机场四线/七线/八线…），只保留
-                 * 规范名对应的轨道线；市域机场线后通段这类 status 非运营的变体已先被过滤。 */
-                if (TP_LINE_QUERY_ALIAS[q]) {
-                    var wantNorm = tpLineNorm(q);
-                    f.list = f.list.filter(function (v) { return tpLineNorm(v.n) === wantNorm; });
+                 * 规范名对应的轨道线；市域机场线后通段这类 status 非运营的变体已先被过滤。
+                 * 用宽松归一并只要求相等（不是包含）：S3(资阳)线 与 S3资阳线 要认成同一条，
+                 * 而「机场四线」这种要挡掉。 */
+                if (alias && alias !== q) {
+                    var wantLoose = tpNameLoose(q);
+                    f.list = f.list.filter(function (v) { return tpNameLoose(v.n) === wantLoose; });
                 }
                 // 全被拒时不写空缓存：弱证据可能误判「只是缺时刻数据」的真实线路
                 if (!f.list.length) { cb(null, 'filtered'); return; }
@@ -2583,7 +2820,10 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             // 与 navLearn 用同一套判据：名字或 type 里出现任一轨道关键词都算地铁。
             // 高德 LineSearch 的 type 在不同城市写法不一，只看「地铁」会漏掉轨道交通、
             // 轻轨、单轨与磁浮；这些线路在速度层再细分成 SUBWAY/MAGLEV/LIGHTRAIL。
-            var m = tpRailName(v.n, v.t) ? 'SUBWAY' : 'BUS';
+            /* 港岛线/文湖线这类没有「地铁/轨道」字样的线路只靠名字判不出轨道，
+             * 但它们在专名线路表里，按表归类（只认变体自己的名字，避免把
+             * 「空港线」查询带回的机场巴士一起算成轨道）。 */
+            var m = (tpRailName(v.n, v.t) || tpSpecialEntry(cityKey, v.n)) ? 'SUBWAY' : 'BUS';
             if (!modeAllowed(m)) return;
             // 速度优先取导航反算的逐线值（18 号线 37、11 号线 43、慢速公交 6 以下都能覆盖），
             // 学不到才退回该制式先验；同一线路不同变体（上下行）共用同一条记录。
@@ -3862,10 +4102,26 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         if (grew || !e.t) e.t = Date.now();
         saveJson(TP_METRO_MAX_KEY, tpMetroMax);
     }
+    /* 专名线路是否已作为某个变体进网：LineSearch 的模糊匹配会顺带带回同族线路
+     * （查「港岛线」返回南港岛线、查「有轨电车蓉2号线」返回支线、查「佛山2号线」
+     * 返回佛山地铁2号线），这些线不必再按名字补查一遍。 */
+    function tpRouteHasLine(name) {
+        var want = tpNameLoose(name);
+        if (!want) return false;
+        var qs = Object.keys(routes);
+        for (var i = 0; i < qs.length; i++) {
+            var list = routes[qs[i]] || [];
+            for (var j = 0; j < list.length; j++) {
+                if (tpNameLoose(list[j].name) === want) return true;
+            }
+        }
+        return false;
+    }
     function namedLineQueries() {
         var out = [];
-        (TP_NAMED_LINES[cityKey] || []).forEach(function (q) {
+        (TP_NAMED_LINES[tpCityNorm(cityKey)] || []).forEach(function (q) {
             if (!q || routes[q] || queryState[q] || tpUcBlocked(cityKey, q, true)) return;
+            if (tpRouteHasLine(q)) return;
             out.push(q);
         });
         return out;
@@ -4562,6 +4818,7 @@ function initApp() {
         var dmRow = document.getElementById('transitDataRow');
         var dmHint = document.getElementById('transitDataHint');
         var dpRow = document.getElementById('departRow');
+        var exRow = document.getElementById('extraLineRow');
         if (!modeSel || !dmSel) return;
         function sync() {
             var transit = modeSel.value === 'SUBWAY,BUS' || modeSel.value === 'SUBWAY' || modeSel.value === 'BUS';
@@ -4570,8 +4827,9 @@ function initApp() {
             if (!transit) dmSel.value = 'legacy';
             dmSel.title = transit ? '公交/地铁等时圈的数据源' : '仅公交/地铁圈可选数据源';
             if (dmHint) dmHint.style.display = transit ? '' : 'none';
-            // 出发时段只对实时线网圈有效：高德到达圈接口没有出发时间参数
+            // 出发时段与补充线路只对实时线网圈有效：高德到达圈接口没有出发时间参数
             if (dpRow) dpRow.style.display = (transit && dmSel.value === 'precise') ? '' : 'none';
+            if (exRow) exRow.style.display = (transit && dmSel.value === 'precise') ? '' : 'none';
         }
         // 旧到达圈/Mapbox 上限 60 分钟，实时线网圈与步行/骑行可到 120。只在用户主动切换时
         // 钳制已填时长：初始化时 URL/方案包可能恢复了 90 分钟的实时圈，不能在这里抹掉。
@@ -4856,6 +5114,7 @@ function tpAlgoSig() {
         String(poiKind) + '|' + String(poiLineNames) + '|' + String(poiAddressText) + '|' +
         String(groupStationPois) + '|' + String(stationGroupKey) + '|' + String(stationDisplayName) + '|' +
         JSON.stringify(TP_NAMED_LINES) + '|' + JSON.stringify(TP_LINE_QUERY_ALIAS) + '|' +
+        tpSpecialSig() + '|' +
         String(tpFilterLineVariants) + '|' + String(tpUcKey) + '|' + String(tpUcPhaseBlocked) + '|' +
         JSON.stringify(TP_SPEED_SPEC) + '|' + TP_SPEED_VER + '|' +
         TP_NAV_CAP_MAX + '|' + TP_NAV_REFINE_CAP + '|' + TP_NAV_CAL_MAX + '|' +
@@ -6347,9 +6606,16 @@ var tpUcState = { strong: {}, weak: {}, phaseStops: {} };
  * 18 号线主线一起拉黑。上海 18 号线二期在建、主线正常运营，实测整条 18 号线消失后
  * 银南大厦连御桥/下沙都到不了。 */
 function tpUcBaseKey(name) {
-    var nm = tpLineNorm(name) || String(name || '').replace(/\s+/g, '');
-    var m = /(\d+)号线/.exec(nm);
-    return m ? ('n:' + m[1]) : nm;   // 20号线东延伸 / 地铁20号线 → n:20
+    // 先剥掉「(在建)」前缀，否则 tpLineNorm 会从头截断成空串，n:20 之类的键就丢了
+    var raw = String(name || '').replace(/\s+/g, '')
+        .replace(/^[（(](?:在建|规划|拟建|暂缓|未开通)[）)]/, '');
+    var nm = tpLineNorm(raw) || raw;
+    /* 只有「[城市/地铁]N号线」这种编号线才归一成 n:N。有轨电车蓉2号线、S1号线
+     * 里的数字不是线路编号，套 n:2/n:1 会与同城地铁共键——成都一条 (在建)2号线
+     * 曾把有轨电车蓉2号线一起拉黑，S1号线也会被 1 号线的在建标记误伤。 */
+    if (/有轨|轻轨|单轨|磁浮|磁悬浮|云巴|空轨|APM|胶轮|捷运|铁路|城际/i.test(nm)) return nm;
+    var m = /^(?:[\u4e00-\u9fa5]{2,4})?(\d+)号线/.exec(nm);
+    return m ? ('n:' + m[1]) : nm;   // 20号线东延伸 / 地铁20号线 / 成都地铁2号线 → n:20/n:2
 }
 function tpUcPhase(name) {
     var raw = String(name || '').replace(/\s+/g, '');
