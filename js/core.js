@@ -1,0 +1,617 @@
+/* ============ 配置与密钥管理 ============ */
+function parseYAML(text) {
+    var out = {};
+    text.split(/\r?\n/).forEach(function (line) {
+        var idx = line.indexOf(':');
+        if (idx < 0 || line.trim().startsWith('#')) return;
+        var key = line.slice(0, idx).trim();
+        var val = line.slice(idx + 1).trim();
+        if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+            val = val.slice(1, -1);
+        }
+        out[key] = val;
+    });
+    return out;
+}
+
+var AMAP_KEY = '';
+var AMAP_CODE = '';
+var MAPBOX_TOKEN = '';
+var PLACEHOLDER_KEY = 'YOUR_KEY_HERE';
+/* 默认视野是全国而不是某个城市：部署者在 config.yaml 写 map_center 就按配置来，
+ * 没写时由 IP 定位落到用户所在城市（见 initApp 里的 map.getCity），全国通用。 */
+var MAP_CENTER = [108.5, 34.0];         // 全国视野中心（GCJ-02），config.yaml 的 map_center 可覆盖
+var MAP_ZOOM = 5;
+var mapViewConfigured = false;          // config.yaml 是否显式指定了 map_center/map_zoom
+var WALK_SPEED = 4.5;   // 近似步行圈配速 km/h，config.yaml walk_speed 可覆盖
+var RIDE_SPEED = 9;     // 近似骑行圈配速 km/h，config.yaml ride_speed 可覆盖
+
+function parseMapView(centerStr, zoomStr) {
+    if (centerStr) {
+        var parts = centerStr.split(',').map(function (s) { return parseFloat(s.trim()); });
+        if (parts.length === 2 && !isNaN(parts[0]) && !isNaN(parts[1])) {
+            MAP_CENTER = parts;
+            mapViewConfigured = true;
+        }
+    }
+    if (zoomStr) {
+        var z = parseInt(zoomStr, 10);
+        if (!isNaN(z)) { MAP_ZOOM = z; mapViewConfigured = true; }
+    }
+}
+
+function initKeys(cfgKey, cfgCode, cfgMapbox) {
+    var storedKey = localStorage.getItem('amap_key') || '';
+    var storedCode = localStorage.getItem('amap_code') || '';
+    AMAP_KEY = storedKey || cfgKey || '';
+    AMAP_CODE = storedCode || cfgCode || '';
+    MAPBOX_TOKEN = localStorage.getItem('mapbox_token') || cfgMapbox || '';
+
+    if (!AMAP_KEY || !AMAP_CODE || AMAP_KEY === PLACEHOLDER_KEY) {
+        showKeyModal();
+    } else {
+        loadAMap();
+    }
+}
+
+function saveKeys(k, c) {
+    if (!k || !c) { toast('Key 和安全密钥都要填写'); return false; }
+    localStorage.setItem('amap_key', k);
+    localStorage.setItem('amap_code', c);
+    location.reload();
+    return true;
+}
+
+/* 页脚「重新配置密钥」：换 key 的兜底入口，弹窗输入框不回显已有密钥 */
+document.getElementById('rekeyLink').onclick = function (e) {
+    e.preventDefault();
+    showKeyModal();
+};
+
+function showKeyModal() {
+    document.getElementById('keyModal').classList.add('show');
+    setTimeout(function () { document.getElementById('modalKey').focus(); }, 0);
+}
+function hideKeyModal() {
+    document.getElementById('keyModal').classList.remove('show');
+}
+
+/* 弹窗键盘交互：Esc 仅在已有可用密钥时可关（首次无密钥强制配置时 Esc 无效）；Tab 焦点在弹窗内循环 */
+document.getElementById('keyModal').addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' || e.key === 'Esc') {
+        if (AMAP_KEY && AMAP_CODE && AMAP_KEY !== PLACEHOLDER_KEY) hideKeyModal();
+        e.preventDefault();
+        return;
+    }
+    if (e.key !== 'Tab') return;
+    var focusables = this.querySelectorAll('.modal-box input, .modal-box button, .modal-box a[href]');
+    if (!focusables.length) return;
+    var first = focusables[0], last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+});
+
+document.getElementById('modalSaveBtn').onclick = function () {
+    var k = document.getElementById('modalKey').value.trim();
+    var c = document.getElementById('modalCode').value.trim();
+    if (saveKeys(k, c)) hideKeyModal();
+};
+
+/* 关闭按钮 + 点击外部空白区域关闭 */
+document.getElementById('keyModalClose').onclick = hideKeyModal;
+document.getElementById('keyModal').addEventListener('mousedown', function (e) {
+    if (e.target === this) hideKeyModal();
+});
+
+/* 精确路网圈说明图标：悬停显示；移动端点击切换，点别处收起 */
+(function () {
+    var icon = document.getElementById('preciseInfo');
+    if (!icon) return;
+    icon.addEventListener('click', function (e) {
+        e.stopPropagation();
+        icon.classList.toggle('open');
+    });
+    document.addEventListener('click', function (e) {
+        if (!icon.contains(e.target)) icon.classList.remove('open');
+    });
+})();
+
+/* 配速来自 config.yaml（开发者配置，页面无入口）；缺省/越界保持默认值 */
+function applySpeedConfig(walkVal, rideVal) {
+    var w = parseFloat(walkVal), r = parseFloat(rideVal);
+    if (isFinite(w) && w > 0 && w <= 20) WALK_SPEED = w;
+    if (isFinite(r) && r > 0 && r <= 40) RIDE_SPEED = r;
+}
+
+/* 下车后步行半径上限：config.yaml 给默认值，用户可在网页改并存 localStorage（用户值优先）。
+ * 限制在 [下限, 硬上限]，越界卡到边界；硬上限防止设得过大拖慢几何生成。 */
+var STATION_WALK_MAX_KEY = 'house_tool_station_walk_max';
+function clampStationRadius(v) {
+    var n = parseFloat(v);
+    if (!isFinite(n)) return null;
+    return Math.max(TP_STATION_RADIUS_MIN, Math.min(TP_STATION_RADIUS_HARD_MAX, n));
+}
+function applyStationRadiusConfig(val) {
+    var v = clampStationRadius(val);
+    if (v !== null) TP_STATION_RADIUS_MAX = v;
+}
+function syncStationWalkInput() {
+    var inp = document.getElementById('stationWalkMax');
+    if (inp) inp.value = TP_STATION_RADIUS_MAX;
+}
+/* 网页输入：clamp → 写全局 → 存 localStorage → 回写输入框（显示卡住后的值） */
+function onStationWalkMaxChange() {
+    var inp = document.getElementById('stationWalkMax');
+    if (!inp) return;
+    var v = clampStationRadius(inp.value);
+    if (v === null) { syncStationWalkInput(); toast('请输入有效的米数'); return; }
+    TP_STATION_RADIUS_MAX = v;
+    try { localStorage.setItem(STATION_WALK_MAX_KEY, String(v)); } catch (e) { /* ignore */ }
+    syncStationWalkInput();
+    toast('下车后步行上限已设为 ' + v + ' 米（新建/刷新圈生效，已有圈不变）');
+}
+
+/* 先读配置再加载地图：这里只发起请求并保存结果，解析与初始化放到 boot.js，
+ * 等所有模块定义就绪后再消费，避免拆分文件后配置回调早于 loadAMap/initApp 定义执行。 */
+var configTextPromise = fetch('config.yaml')
+    .then(function (r) { return r.text(); })
+    .catch(function () { return null; });
+
+function toast(msg, ms) {
+    var t = document.getElementById('toast');
+    t.textContent = msg;
+    t.style.display = 'block';
+    clearTimeout(t._timer);
+    t._timer = setTimeout(function () { t.style.display = 'none'; }, ms || 2500);
+}
+
+/* ============ 进度浮条：精确路网圈与批量通勤共用（两者各自有禁用态，不会并发） ============ */
+function progressBar() { return document.getElementById('progBar'); }
+/* 重试按钮只在「确实有未结束的高德请求」时出现：本地重算/生成几何阶段没有请求可重发，
+ * 显示一个点了只会报错的按钮没有意义。 */
+function refreshProgRetry() {
+    var bar = progressBar();
+    var btn = document.getElementById('progRetry');
+    if (!btn) return;
+    btn.style.display = (bar.style.display !== 'none' && bar._onRetry && API_LIVE_RETRY) ? '' : 'none';
+}
+function progressShow(text, onCancel, onRetry) {
+    var bar = progressBar();
+    bar._onCancel = onCancel || null;
+    bar._onRetry = onRetry || null;
+    bar._retrying = false;
+    bar.querySelector('.fill').style.width = '0%';
+    bar.querySelector('.txt').textContent = text;
+    document.getElementById('progCancel').style.display = onCancel ? '' : 'none';
+    bar.style.display = 'flex';
+    refreshProgRetry();
+}
+function progressUpdate(done, total, text) {
+    var bar = progressBar();
+    var pct = total ? Math.round(done / total * 100) : 0;
+    bar.querySelector('.fill').style.width = pct + '%';
+    bar.querySelector('.txt').textContent = (text ? text + ' ' : '') + done + '/' + total + '（' + pct + '%）';
+    refreshProgRetry();
+}
+function progressHide() {
+    var bar = progressBar();
+    bar.style.display = 'none';
+    bar._onCancel = null;
+    bar._onRetry = null;
+    bar._retrying = false;
+    refreshProgRetry();
+}
+document.getElementById('progCancel').onclick = function () {
+    var bar = progressBar();
+    var fn = bar._onCancel;
+    if (!fn) return;
+    bar._onCancel = null;
+    fn();
+};
+/* 重试：由具体任务决定语义（实时圈是「只重发当前在途的高德请求」，不重启流程）。
+ * 1.2 秒内只响应一次，避免连点重复重发。 */
+document.getElementById('progRetry').onclick = function () {
+    var bar = progressBar();
+    if (!bar._onRetry || bar._retrying) return;
+    bar._retrying = true;
+    setTimeout(function () { bar._retrying = false; }, 1200);
+    bar._onRetry();
+};
+
+/* 首屏引导条（关闭后写入 localStorage，不再显示） */
+(function initGuideBar() {
+    if (localStorage.getItem('house_tool_guide_closed') === '1') return;
+    var bar = document.getElementById('guideBar');
+    bar.style.display = 'flex';
+    document.getElementById('guideClose').onclick = function () {
+        bar.style.display = 'none';
+        try { localStorage.setItem('house_tool_guide_closed', '1'); } catch (e) { /* ignore */ }
+    };
+})();
+
+/* 移动端面板抽屉：点击循环 46% → 85% → 收起；支持 touch 拖拽实时调高、松手吸附最近档位（桌面端按钮隐藏） */
+(function initPanelDrawer() {
+    var grab = document.getElementById('panelGrab');
+    var panel = document.getElementById('panel');
+    var states = ['', 'h-full', 'h-min'];
+    var labels = ['▲ 展开面板', '▼ 收起面板', '▲ 恢复面板'];
+    var cur = 0;
+    grab.addEventListener('click', function () {
+        if (grab._dragged) { grab._dragged = false; return; }   // 拖拽结束的抬手 click 不再切档
+        if (states[cur]) panel.classList.remove(states[cur]);
+        cur = (cur + 1) % states.length;
+        if (states[cur]) panel.classList.add(states[cur]);
+        grab.textContent = labels[cur];
+        if (typeof map !== 'undefined' && map) map.resize();
+    });
+    var startY = 0, startH = 0, dragging = false;
+    grab.addEventListener('touchstart', function (e) {
+        if (window.innerWidth > 768) return;
+        startY = e.touches[0].clientY;
+        startH = panel.offsetHeight;
+        dragging = true;
+        grab._dragged = false;
+        panel.style.transition = 'none';   // 拖拽跟手期间禁掉高度过渡
+    }, { passive: true });
+    grab.addEventListener('touchmove', function (e) {
+        if (!dragging) return;
+        var dy = startY - e.touches[0].clientY;   // 手指上推 = 面板变高
+        if (!grab._dragged && Math.abs(dy) < 8) return;   // 位移 <8px 视为点击
+        grab._dragged = true;
+        var vh = window.innerHeight;
+        var h = Math.min(vh * 0.85, Math.max(92, startH + dy));
+        panel.classList.remove('h-full');
+        panel.classList.remove('h-min');
+        panel.style.height = h + 'px';
+        e.preventDefault();
+    }, { passive: false });
+    grab.addEventListener('touchend', function () {
+        if (!dragging) return;
+        dragging = false;
+        panel.style.transition = '';
+        if (!grab._dragged) return;   // 视为点击，交给 click 循环切档
+        var vh = window.innerHeight;
+        var h = panel.offsetHeight;
+        var snaps = [92, vh * 0.46, vh * 0.85];   // 对应档位 h-min / 默认 46% / h-full
+        var stateIdx = [2, 0, 1];
+        var best = 0;
+        for (var i = 1; i < snaps.length; i++) {
+            if (Math.abs(h - snaps[i]) < Math.abs(h - snaps[best])) best = i;
+        }
+        if (states[cur]) panel.classList.remove(states[cur]);
+        cur = stateIdx[best];
+        if (states[cur]) panel.classList.add(states[cur]);
+        grab.textContent = labels[cur];
+        panel.style.height = h + 'px';   // 从拖拽高度过渡到吸附档位
+        void panel.offsetHeight;
+        panel.style.height = '';
+        if (typeof map !== 'undefined' && map) map.resize();
+    });
+})();
+
+/* 时长快捷 chips：实时线网圈到 120 分钟，步行/骑行到 90，旧到达圈/Mapbox 到 60；点击填入输入框，仍可手输 */
+function renderMinChips() {
+    var box = document.getElementById('minChips');
+    box.innerHTML = '';
+    var mode = document.getElementById('mode').value;
+    var isTransit = mode === 'SUBWAY,BUS' || mode === 'SUBWAY' || mode === 'BUS';
+    var precise = isTransit && (document.getElementById('transitDataMode') || {}).value === 'precise';
+    var opts = precise ? [15, 30, 45, 60, 90, 120]
+        : (mode === 'walk' || mode === 'ride') ? [15, 30, 45, 60, 90]
+        : [15, 30, 45, 60];
+    opts.forEach(function (m) {
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'ghost min-chip';
+        b.textContent = m + ' 分钟';
+        b.onclick = function () { document.getElementById('minutes').value = m; };
+        box.appendChild(b);
+    });
+}
+document.getElementById('mode').onchange = renderMinChips;
+var dmChips = document.getElementById('transitDataMode');
+if (dmChips) dmChips.addEventListener('change', renderMinChips);
+renderMinChips();
+
+/* 转义后拼入 innerHTML / 高德 label，避免 POI 名或分享链接 ?name= 注入 HTML */
+function escapeHtml(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (ch) {
+        return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch];
+    });
+}
+
+/* ============ 高德 API 调用治理：令牌桶限流 + 错误识别 + 指数退避重试 ============ */
+/* 实测同一 key 并发 30 次检索只有 5 次成功（其余 CUQPS_HAS_EXCEEDED_THE_LIMIT），
+   故统一限到 3 次/秒，且不再允许突发（容量 1），避免瞬间打满 QPS */
+var API_BUCKET = { capacity: 1, tokens: 1, refillPerMs: 3 / 1000, last: Date.now() };
+function apiThrottleWait() {
+    var now = Date.now();
+    API_BUCKET.tokens = Math.min(API_BUCKET.capacity, API_BUCKET.tokens + (now - API_BUCKET.last) * API_BUCKET.refillPerMs);
+    API_BUCKET.last = now;
+    if (API_BUCKET.tokens >= 1) { API_BUCKET.tokens -= 1; return 0; }
+    return Math.ceil((1 - API_BUCKET.tokens) / API_BUCKET.refillPerMs);
+}
+var API_RETRY_MAX = 4;
+var API_RETRYABLE = /CUQPS|QPS|TOO_FREQUENT|OVER_FLOW/i;
+var API_QUOTA_OUT = /DAILY_QUERY_OVER_LIMIT|QUOTA_PLAN_RUN_OUT/i;
+var API_BAD_KEY = /INVALID_USER_KEY|INVALID_USER_SCODE|USER_KEY_PLAT_NOMATCH|SERVICE_NOT_AVAILABLE/i;
+var apiWarnToastAt = 0;
+
+/* 「重试」按钮用：记录当前仍未结束的逻辑请求（含限流/退避等待），可立即重发。
+ * 只重发、不推进调用方状态机——旧请求的回调（含 15s 超时）整批作废，
+ * 否则重试后旧回调以 error/empty 返回，会把线路查询标成 failed、把导航写进负缓存。 */
+var API_LIVE_RETRY = null;
+function apiRetryInFlight() {
+    var h = API_LIVE_RETRY;
+    if (!h) return false;
+    API_LIVE_RETRY = null;
+    return (typeof h.retry === 'function' ? h.retry() : h()) !== false;
+}
+
+// 统一封装一次高德异步调用：
+//   opts.run(cb)          发起调用，结果通过 cb(status, result) 回传
+//   opts.isSuccess(s, r)  判定业务成功（如 complete 且确有数据）
+//   opts.onDone(state, r) state ∈ success | empty（调用完成但无数据） | error（失败或重试耗尽）
+// QPS/并发限流自动指数退避重试；配额耗尽、密钥无效给出明确提示；其余失败直接返回由调用方处理。
+function amapRequest(label, opts) {
+    var statusRetries = 0;   // 业务限流错误的重试次数
+    var throwRetries = 0;    // run() 同步抛异常的重试次数
+    var timeoutRetries = 0;  // 15s 无回调的自动重试次数（只重试 1 次）
+    var reqDone = false;     // 最终结果已经交给调用方
+    var queueTimer = null;   // 限流/退避等待：这段时间没有在途回调，但逻辑请求仍未结束
+    var live = null;         // 当前真正在途的一次 attempt
+    function finishReq(state, result) {
+        if (reqDone) return;
+        reqDone = true;
+        if (API_LIVE_RETRY === reqHandle) API_LIVE_RETRY = null;
+        refreshProgRetry();
+        opts.onDone(state, result);
+    }
+    /* 重试按钮：作废在途 attempt 或退避计时器，立刻重发同一次逻辑请求。
+     * 调用方状态机不推进——旧回调（含 15s 超时）整批作废，进度与已查样本都保留。 */
+    function retryNow() {
+        if (reqDone) return false;
+        if (live) { live.cancel(); live = null; }
+        if (queueTimer) { clearTimeout(queueTimer); queueTimer = null; }
+        if (API_LIVE_RETRY !== reqHandle) API_LIVE_RETRY = reqHandle;
+        refreshProgRetry();
+        issue(0);
+        return true;
+    }
+    var reqHandle = { retry: retryNow };
+    function issue(delay) {
+        queueTimer = setTimeout(function () {
+            queueTimer = null;
+            if (reqDone) return;
+            var settled = false, timer = null, attempt = null;
+            function once(status, result) {
+                if (settled || reqDone) return;
+                settled = true;
+                if (timer) clearTimeout(timer);
+                if (live === attempt) live = null;
+                done(status, result);
+            }
+            /* JSAPI 在每日配额耗尽或网络中断时可能永远不回调：没有兜底会把整个建圈
+             * 卡在「检索站点线路 39/1100」，用户只能取消。15s 视为失败，但先自动
+             * 重发一次同一个逻辑请求——单次抖动就让整条线路整轮 failed 太浪费；
+             * 第二次仍无回调才交给调用方处理。 */
+            timer = setTimeout(function () {
+                if (timeoutRetries < 1 && attempt.cancel()) {
+                    timeoutRetries++;
+                    issue(0);
+                    return;
+                }
+                once('error', { info: 'TIMEOUT' });
+            }, 15000);
+            attempt = {
+                cancel: function () {
+                    if (settled) return false;
+                    settled = true;
+                    if (timer) clearTimeout(timer);
+                    timer = null;
+                    if (live === attempt) live = null;
+                    return true;
+                }
+            };
+            live = attempt;
+            try {
+                opts.run(once);
+            } catch (e) {
+                // 重试前先把本次作废并清掉超时器，否则旧计时器会在重试期间误判 TIMEOUT
+                if (settled) return;
+                if (throwRetries < 2) {
+                    throwRetries++;
+                    attempt.cancel();
+                    queueTimer = setTimeout(function () {
+                        queueTimer = null;
+                        if (!reqDone) issue(0);
+                    }, 600);
+                    return;
+                }
+                once('error', { info: String(e && e.message || e) });
+            }
+        }, typeof delay === 'number' ? delay : apiThrottleWait());
+    }
+    function warn(msg) {
+        if (Date.now() - apiWarnToastAt < 8000) return;
+        apiWarnToastAt = Date.now();
+        toast(label + '：' + msg, 6000);
+    }
+    function done(status, result) {
+        if (opts.isSuccess(status, result)) { finishReq('success', result); return; }
+        // 失败时高德有时直接返回错误码字符串（如 CUQPS_HAS_EXCEEDED_THE_LIMIT），而非 info 字段
+        var info = typeof result === 'string' ? result : String((result && (result.info || result.errorInfo)) || '');
+        if (API_RETRYABLE.test(info) && statusRetries < API_RETRY_MAX) {
+            statusRetries++;
+            // 退避期间保留 API_LIVE_RETRY：重试按钮能立刻打断退避、重发同一次请求
+            issue(Math.min(400 * Math.pow(2, statusRetries), 8000));
+            return;
+        }
+        if (API_QUOTA_OUT.test(info)) warn('今日配额已用尽，请稍后重试');
+        else if (API_BAD_KEY.test(info)) warn('密钥无效或服务未开通（需「Web端(JS API)」类型）');
+        finishReq((status === 'complete' || status === 'no_data') ? 'empty' : 'error', result);
+    }
+    API_LIVE_RETRY = reqHandle;
+    refreshProgRetry();
+    issue();
+}
+
+/* ============ 通勤结果缓存（同起点坐标 + 同候选点跨会话复用，省配额） ============ */
+var commuteCache = {};
+try {
+    commuteCache = JSON.parse(localStorage.getItem('house_tool_commute_cache') || '{}') || {};
+} catch (e) { commuteCache = {}; }
+
+function persistCommuteCache() {
+    try {
+        var keys = Object.keys(commuteCache);
+        if (keys.length > 900) {
+            var trimmed = {};
+            keys.slice(-500).forEach(function (k) { trimmed[k] = commuteCache[k]; });
+            commuteCache = trimmed;
+        }
+        localStorage.setItem('house_tool_commute_cache', JSON.stringify(commuteCache));
+    } catch (e) { /* 存储满等异常情况静默忽略 */ }
+}
+
+// 批量计算时每个 item 都会调用，防抖合并写盘，避免几百次整包序列化卡顿
+var persistTimer = null;
+function schedulePersistCache() {
+    clearTimeout(persistTimer);
+    persistTimer = setTimeout(persistCommuteCache, 800);
+}
+
+/* ============ 候选地点解析缓存：成功即保存，失败不覆盖，下次导入优先复用 ============ */
+var GEO_CACHE_KEY = 'house_tool_geocode_cache';
+var IMPORTED_KEY = 'house_tool_imported_pois';
+
+function loadJson(key, fallback) {
+    try {
+        var v = JSON.parse(localStorage.getItem(key));
+        return v == null ? fallback : v;
+    } catch (e) { return fallback; }
+}
+function saveJson(key, value) {
+    try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* 配额满时静默忽略 */ }
+}
+
+var geocodeCache = loadJson(GEO_CACHE_KEY, {});
+var importedPois = loadJson(IMPORTED_KEY, []);
+if (!Array.isArray(importedPois)) importedPois = [];
+
+function geoKey(kw, city) {
+    // 城市去掉「市」后缀，避免 map.getCity 与配置里“上海市/上海”两种写法各存一份
+    return String(city || '').replace(/市$/, '').trim() + '|' + String(kw || '').replace(/\s+/g, ' ').trim();
+}
+function poiFromEntry(e) {
+    return { id: e.id || '', name: e.name || '', address: e.address || '', location: new AMap.LngLat(e.lng, e.lat) };
+}
+function poiEntry(poi) {
+    return { id: poi.id || '', name: poi.name || '', address: poi.address || '', lng: poi.location.lng, lat: poi.location.lat };
+}
+function entryKey(e) {
+    return e.id || (e.name + '@' + e.lng + ',' + e.lat);
+}
+/* 记录一次成功定位：有关键词时写入检索缓存；同时写入导入点列表供下次启动恢复 */
+function rememberPoi(poi, kw, city) {
+    if (!poi || !poi.location) return;
+    var e = poiEntry(poi);
+    if (kw) {
+        geocodeCache[geoKey(kw, city)] = e;
+        var keys = Object.keys(geocodeCache);
+        if (keys.length > 500) keys.slice(0, keys.length - 400).forEach(function (k) { delete geocodeCache[k]; });
+        saveJson(GEO_CACHE_KEY, geocodeCache);
+    }
+    importedPois = importedPois.filter(function (x) { return entryKey(x) !== entryKey(e); });
+    importedPois = importedPois.concat([e]).slice(-300);
+    saveJson(IMPORTED_KEY, importedPois);
+}
+/* 启动时恢复上次导入成功的候选点，坐标来自缓存，不再消耗检索配额 */
+function restoreImportedPois() {
+    importedPois.forEach(function (e) {
+        if (!e || !Number.isFinite(e.lng) || !Number.isFinite(e.lat)) return;
+        var poi = poiFromEntry(e);
+        if (!communities[poiKey(poi)]) addCommunity(poi, 'import');
+    });
+    refreshMembership();
+    renderPoiList();
+}
+
+function coordKey(l) { return l.lng.toFixed(5) + ',' + l.lat.toFixed(5); }
+function currentWalkSpeed() {
+    return (isFinite(WALK_SPEED) && WALK_SPEED > 0 && WALK_SPEED <= 20) ? WALK_SPEED : 4.5;
+}
+function currentRideSpeed() {
+    return (isFinite(RIDE_SPEED) && RIDE_SPEED > 0 && RIDE_SPEED <= 40) ? RIDE_SPEED : 9;
+}
+
+/* 闭合折线三点滑动平均，弱化二分边界的锯齿 */
+function smoothClosed(pts) {
+    if (!pts || pts.length < 5) return pts;
+    var out = [];
+    for (var i = 0; i < pts.length; i++) {
+        var a = pts[(i - 1 + pts.length) % pts.length], b = pts[i], c = pts[(i + 1) % pts.length];
+        out.push([(a[0] + b[0] + c[0]) / 3, (a[1] + b[1] + c[1]) / 3]);
+    }
+    return out;
+}
+
+/* 精确步行/骑行等时圈：RAYS 个方向各用真实路径规划二分「minutes 分钟内可达」的边界
+   ctrl（可选）= {aborted:false} 取消信号：置 aborted 后在飞请求结果全部丢弃，onDone 不再触发 */
+function buildPreciseRing(center, mode, minutes, onProgress, onDone, ctrl) {
+    var RAYS = 24, STEPS = 8, CONC = 4;
+    var speedKmH = (mode === 'walk') ? currentWalkSpeed() : currentRideSpeed();
+    var targetSec = minutes * 60;
+    var maxR = speedKmH / 3.6 * targetSec * 1.8;   // 扫描上限按 1.8 倍绕行系数估计
+    var kx = 111320 * Math.cos(center[1] * Math.PI / 180), ky = 110540;
+    var results = new Array(RAYS);
+    var started = 0, finished = 0;
+
+    function ptAt(i, r) {
+        var a = 2 * Math.PI * i / RAYS;
+        return [center[0] + r * Math.cos(a) / kx, center[1] + r * Math.sin(a) / ky];
+    }
+    function routeSec(target, cb) {
+        var searcher = (mode === 'walk') ? new AMap.Walking() : new AMap.Riding();
+        amapRequest(MODE_LABEL[mode] + '圈', {
+            run: function (cb2) { searcher.search(center, target, cb2); },
+            isSuccess: function (s, r) { return s === 'complete' && !!(r && r.routes && r.routes.length); },
+            onDone: function (status, result) {
+                cb(status === 'success' ? result.routes[0].time : null);
+            }
+        });
+    }
+    function ray(i) {
+        var lo = 0, hi = maxR, step = 0;
+        routeSec(ptAt(i, hi), function (t) {
+            // 上限可达：边界超出扫描范围，钳制到 maxR
+            if (t != null && t <= targetSec) { results[i] = { r: maxR }; finishOne(); return; }
+            (function bisect() {
+                if (step >= STEPS) { results[i] = { r: (lo + hi) / 2 }; finishOne(); return; }
+                step++;
+                var mid = (lo + hi) / 2;
+                routeSec(ptAt(i, mid), function (t2) {
+                    if (t2 != null && t2 <= targetSec) lo = mid; else hi = mid;
+                    bisect();
+                });
+            })();
+        });
+    }
+    function finishOne() {
+        if (ctrl && ctrl.aborted) return;   // 已取消：丢弃在飞请求的结果，不再推进
+        finished++;
+        if (onProgress) onProgress(finished, RAYS);
+        pump();
+    }
+    function pump() {
+        while (started < RAYS && started - finished < CONC) ray(started++);
+        if (finished === RAYS) {
+            var pts = [];
+            for (var i = 0; i < RAYS; i++) {
+                if (results[i]) pts.push(ptAt(i, results[i].r));
+            }
+            onDone(pts.length >= 6 ? smoothClosed(pts) : pts);
+        }
+    }
+    pump();
+}
