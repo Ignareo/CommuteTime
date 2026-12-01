@@ -138,7 +138,7 @@
         box-shadow: 0 4px 16px rgba(0,0,0,.14); padding: 8px 12px;
         font-size: 12px; color: #374151; max-width: 94%;
     }
-    #progBar .txt { white-space: nowrap; }
+    #progBar .txt { white-space: nowrap; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
     #progBar .track { width: 160px; height: 8px; background: #e5e7eb; border-radius: 4px; overflow: hidden; flex-shrink: 0; }
     #progBar .fill { display: block; height: 100%; width: 0%; background: #2563eb; transition: width .2s; }
     #progBar button { height: 24px; font-size: 12px; padding: 0 10px; margin: 0; flex-shrink: 0; }
@@ -277,6 +277,11 @@
                     <input type="number" id="stationWalkMax" min="120" max="2000" step="50" style="flex:0 0 76px"> 米
                 </label>
             </div>
+            <div class="row" id="extraLineRow" style="margin-top:6px;display:none">
+                <input type="text" id="extraLineInput" placeholder="补充线路，如 成都:S3资阳线" style="flex:1 1 100px" title="实时圈补查编号线以外的小众线路：填「城市:线路名」；线路名查不到时用「城市:线路名=查询名」指定 LineSearch 请求串。仅对新建/刷新的圈生效，已有圈不自动重算。">
+                <button id="extraLineBtn" class="ghost" style="flex:0 0 auto" title="加入这条线路">＋</button>
+            </div>
+            <div class="hint" id="extraLineList" style="display:none"></div>
             <div class="row" id="departRow" style="margin-top:6px;display:none">
                 <label style="flex:1 1 auto;font-size:12px;color:#374151;display:flex;align-items:center;gap:4px" title="实时线网圈的出发时段。选「现在出发」按调用时刻规划；选固定时段或自定义时刻则用换乘接口的出发时间参数（leaveAt）钉在该时刻，可精确到分钟。改动仅对新建或刷新的圈生效，已有圈不自动重算。">
                     出发时段
@@ -374,7 +379,8 @@
 <div id="progBar">
     <span class="txt"></span>
     <span class="track"><span class="fill"></span></span>
-    <button type="button" class="ghost">取消</button>
+    <button type="button" class="ghost" id="progRetry" style="display:none">重试</button>
+    <button type="button" class="ghost" id="progCancel">取消</button>
 </div>
 
 <div id="keyModal" role="dialog" aria-modal="true" aria-labelledby="keyModalTitle">
@@ -596,28 +602,55 @@ function toast(msg, ms) {
 
 /* ============ 进度浮条：精确路网圈与批量通勤共用（两者各自有禁用态，不会并发） ============ */
 function progressBar() { return document.getElementById('progBar'); }
-function progressShow(text, onCancel) {
+/* 重试按钮只在「确实有未结束的高德请求」时出现：本地重算/生成几何阶段没有请求可重发，
+ * 显示一个点了只会报错的按钮没有意义。 */
+function refreshProgRetry() {
+    var bar = progressBar();
+    var btn = document.getElementById('progRetry');
+    if (!btn) return;
+    btn.style.display = (bar.style.display !== 'none' && bar._onRetry && API_LIVE_RETRY) ? '' : 'none';
+}
+function progressShow(text, onCancel, onRetry) {
     var bar = progressBar();
     bar._onCancel = onCancel || null;
+    bar._onRetry = onRetry || null;
+    bar._retrying = false;
     bar.querySelector('.fill').style.width = '0%';
     bar.querySelector('.txt').textContent = text;
-    bar.querySelector('button').style.display = onCancel ? '' : 'none';
+    document.getElementById('progCancel').style.display = onCancel ? '' : 'none';
     bar.style.display = 'flex';
+    refreshProgRetry();
 }
 function progressUpdate(done, total, text) {
     var bar = progressBar();
     var pct = total ? Math.round(done / total * 100) : 0;
     bar.querySelector('.fill').style.width = pct + '%';
     bar.querySelector('.txt').textContent = (text ? text + ' ' : '') + done + '/' + total + '（' + pct + '%）';
+    refreshProgRetry();
 }
 function progressHide() {
     var bar = progressBar();
     bar.style.display = 'none';
     bar._onCancel = null;
+    bar._onRetry = null;
+    bar._retrying = false;
+    refreshProgRetry();
 }
-document.querySelector('#progBar button').onclick = function () {
+document.getElementById('progCancel').onclick = function () {
     var bar = progressBar();
-    if (bar._onCancel) bar._onCancel();
+    var fn = bar._onCancel;
+    if (!fn) return;
+    bar._onCancel = null;
+    fn();
+};
+/* 重试：由具体任务决定语义（实时圈是「只重发当前在途的高德请求」，不重启流程）。
+ * 1.2 秒内只响应一次，避免连点重复重发。 */
+document.getElementById('progRetry').onclick = function () {
+    var bar = progressBar();
+    if (!bar._onRetry || bar._retrying) return;
+    bar._retrying = true;
+    setTimeout(function () { bar._retrying = false; }, 1200);
+    bar._onRetry();
 };
 
 /* 首屏引导条（关闭后写入 localStorage，不再显示） */
@@ -739,6 +772,17 @@ var API_QUOTA_OUT = /DAILY_QUERY_OVER_LIMIT|QUOTA_PLAN_RUN_OUT/i;
 var API_BAD_KEY = /INVALID_USER_KEY|INVALID_USER_SCODE|USER_KEY_PLAT_NOMATCH|SERVICE_NOT_AVAILABLE/i;
 var apiWarnToastAt = 0;
 
+/* 「重试」按钮用：记录当前仍未结束的逻辑请求（含限流/退避等待），可立即重发。
+ * 只重发、不推进调用方状态机——旧请求的回调（含 15s 超时）整批作废，
+ * 否则重试后旧回调以 error/empty 返回，会把线路查询标成 failed、把导航写进负缓存。 */
+var API_LIVE_RETRY = null;
+function apiRetryInFlight() {
+    var h = API_LIVE_RETRY;
+    if (!h) return false;
+    API_LIVE_RETRY = null;
+    return (typeof h.retry === 'function' ? h.retry() : h()) !== false;
+}
+
 // 统一封装一次高德异步调用：
 //   opts.run(cb)          发起调用，结果通过 cb(status, result) 回传
 //   opts.isSuccess(s, r)  判定业务成功（如 complete 且确有数据）
@@ -747,18 +791,64 @@ var apiWarnToastAt = 0;
 function amapRequest(label, opts) {
     var statusRetries = 0;   // 业务限流错误的重试次数
     var throwRetries = 0;    // run() 同步抛异常的重试次数
-    function issue() {
-        setTimeout(function () {
-            var settled = false, timer = null;
+    var timeoutRetries = 0;  // 15s 无回调的自动重试次数（只重试 1 次）
+    var reqDone = false;     // 最终结果已经交给调用方
+    var queueTimer = null;   // 限流/退避等待：这段时间没有在途回调，但逻辑请求仍未结束
+    var live = null;         // 当前真正在途的一次 attempt
+    function finishReq(state, result) {
+        if (reqDone) return;
+        reqDone = true;
+        if (API_LIVE_RETRY === reqHandle) API_LIVE_RETRY = null;
+        refreshProgRetry();
+        opts.onDone(state, result);
+    }
+    /* 重试按钮：作废在途 attempt 或退避计时器，立刻重发同一次逻辑请求。
+     * 调用方状态机不推进——旧回调（含 15s 超时）整批作废，进度与已查样本都保留。 */
+    function retryNow() {
+        if (reqDone) return false;
+        if (live) { live.cancel(); live = null; }
+        if (queueTimer) { clearTimeout(queueTimer); queueTimer = null; }
+        if (API_LIVE_RETRY !== reqHandle) API_LIVE_RETRY = reqHandle;
+        refreshProgRetry();
+        issue(0);
+        return true;
+    }
+    var reqHandle = { retry: retryNow };
+    function issue(delay) {
+        queueTimer = setTimeout(function () {
+            queueTimer = null;
+            if (reqDone) return;
+            var settled = false, timer = null, attempt = null;
             function once(status, result) {
-                if (settled) return;
+                if (settled || reqDone) return;
                 settled = true;
                 if (timer) clearTimeout(timer);
+                if (live === attempt) live = null;
                 done(status, result);
             }
             /* JSAPI 在每日配额耗尽或网络中断时可能永远不回调：没有兜底会把整个建圈
-             * 卡在「检索站点线路 39/1100」，用户只能取消。15s 视为失败交给调用方处理。 */
-            timer = setTimeout(function () { once('error', { info: 'TIMEOUT' }); }, 15000);
+             * 卡在「检索站点线路 39/1100」，用户只能取消。15s 视为失败，但先自动
+             * 重发一次同一个逻辑请求——单次抖动就让整条线路整轮 failed 太浪费；
+             * 第二次仍无回调才交给调用方处理。 */
+            timer = setTimeout(function () {
+                if (timeoutRetries < 1 && attempt.cancel()) {
+                    timeoutRetries++;
+                    issue(0);
+                    return;
+                }
+                once('error', { info: 'TIMEOUT' });
+            }, 15000);
+            attempt = {
+                cancel: function () {
+                    if (settled) return false;
+                    settled = true;
+                    if (timer) clearTimeout(timer);
+                    timer = null;
+                    if (live === attempt) live = null;
+                    return true;
+                }
+            };
+            live = attempt;
             try {
                 opts.run(once);
             } catch (e) {
@@ -766,14 +856,16 @@ function amapRequest(label, opts) {
                 if (settled) return;
                 if (throwRetries < 2) {
                     throwRetries++;
-                    settled = true;
-                    if (timer) clearTimeout(timer);
-                    setTimeout(issue, 600);
+                    attempt.cancel();
+                    queueTimer = setTimeout(function () {
+                        queueTimer = null;
+                        if (!reqDone) issue(0);
+                    }, 600);
                     return;
                 }
                 once('error', { info: String(e && e.message || e) });
             }
-        }, apiThrottleWait());
+        }, typeof delay === 'number' ? delay : apiThrottleWait());
     }
     function warn(msg) {
         if (Date.now() - apiWarnToastAt < 8000) return;
@@ -781,18 +873,21 @@ function amapRequest(label, opts) {
         toast(label + '：' + msg, 6000);
     }
     function done(status, result) {
-        if (opts.isSuccess(status, result)) { opts.onDone('success', result); return; }
+        if (opts.isSuccess(status, result)) { finishReq('success', result); return; }
         // 失败时高德有时直接返回错误码字符串（如 CUQPS_HAS_EXCEEDED_THE_LIMIT），而非 info 字段
         var info = typeof result === 'string' ? result : String((result && (result.info || result.errorInfo)) || '');
         if (API_RETRYABLE.test(info) && statusRetries < API_RETRY_MAX) {
             statusRetries++;
-            setTimeout(issue, Math.min(400 * Math.pow(2, statusRetries), 8000));
+            // 退避期间保留 API_LIVE_RETRY：重试按钮能立刻打断退避、重发同一次请求
+            issue(Math.min(400 * Math.pow(2, statusRetries), 8000));
             return;
         }
         if (API_QUOTA_OUT.test(info)) warn('今日配额已用尽，请稍后重试');
         else if (API_BAD_KEY.test(info)) warn('密钥无效或服务未开通（需「Web端(JS API)」类型）');
-        opts.onDone((status === 'complete' || status === 'no_data') ? 'empty' : 'error', result);
+        finishReq((status === 'complete' || status === 'no_data') ? 'empty' : 'error', result);
     }
+    API_LIVE_RETRY = reqHandle;
+    refreshProgRetry();
     issue();
 }
 
@@ -961,15 +1056,21 @@ function buildPreciseRing(center, mode, minutes, onProgress, onDone, ctrl) {
  *   ① 起点步行范围内的站点来自 PlaceSearch（150700 公交站 + 150500 地铁站），
  *      站点 POI 的 address 字段即途经线路名；
  *   ② 线路名 → LineSearch(extensions: all)：取站序与线路折线（高德只给一向，反向再补一条），
- *      按站间距折算区间用时；
+ *      按站间距与每站罚时折算区间用时；
  *   ③ 以到达时刻为优先级松弛：上车计候车，跨站换乘计步行 + 进出站，下车后按剩余时间步行；
  *      只有「站点线路表未知」时才补一次区域检索，调用次数由预算封顶；
  *   ④ 几何 = 起点步行盘 + 各可达站剩余步行盘 + 实际乘过的区段走廊，栅格化后合并。
- * 时间口径不再用全路网统一的均速：地铁 30km/h、公交 15km/h 只是**兜底先验**。实测逐线差异极大
- * （18 号线约 37km/h、11 号线约 43km/h、部分公交不到 6km/h，相差 3~7 倍），任取一个常数都会
- * 一半偏快一半偏慢，边界处动辄差掉一整站。所以速度改为「导航反算 + 导航复核」：
- *   ⑤ 逐线速度：AMap.Transfer 乘车段的 distance/time 反算该线含停站有效速度，按城市|线路
- *      累积进 house_tool_transit_line_speed，建图时优先用；没有样本才退回 TP_SPEED。
+ * 时间口径不再用全路网统一的均速：地铁 50km/h、公交 18km/h 运行速度只是**兜底先验**。
+ * 实测逐线有效旅速差异极大（18 号线约 37km/h、11 号线约 43km/h、部分公交不到 6km/h，
+ * 相差 3~7 倍），任取一个常数都会一半偏快一半偏慢，边界处动辄差掉一整站。所以速度改为
+ * 「导航反算 + 导航复核」：
+ *   ⑤ 逐线速度：AMap.Transfer 乘车段的 distance/time 反算该线速度，按城市|线路累积进
+ *      house_tool_transit_line_speed，建图时优先用；没有样本才退回制式先验。
+ *      **单靠一个含停站的均速不够**：同样 60km/h 的运行速度，1km 站间距的有效旅速约 33km/h，
+ *      3km 站间距约 47km/h。市区出发的样本站距小、郊区出发的样本站距大，同一条线会学出两个
+ *      不同的均速，于是市区→郊区偏慢（圈偏小）、郊区→市区偏快（圈偏大）。故把乘车时间拆成
+ *      「区间里程 / 运行速度 + 每站停站/加减速罚时」：运行速度按线学习，罚时按制式取常数，
+ *      建图时逐站累加。导航样本记录 Transfer 已返回的 via_num（途经站数），零额外请求。
  *   ⑥ 导航复核：模型跑完后，把所有「可能进圈」的站（估值 ≤ 软地平线）按估值从大到小交给
  *      导航核实——模型若系统性偏快，真实 80 分钟的站可能被估成 45 分钟，早先只查 ±22% 窄带
  *      根本碰不到这种站；先查最远的那批，才能抓住真正决定圈外沿的站点。导航时间覆盖该站，
@@ -993,41 +1094,333 @@ function buildPreciseRing(center, mode, minutes, onProgress, onDone, ctrl) {
  * 时段桶见 tpDepartBucket：Transfer 有 leaveAt 可以钉住出发时刻，默认「现在出发」，
  * 也可由用户选固定时段（早高峰 08:00 等）；缓存/几何仍必须按时段隔离，
  * 否则早高峰算出的圈下午会被直接复用。 */
-var TRANSIT_PRECISE_VER = 'tp5';
+var TRANSIT_PRECISE_VER = 'tp6';
 var TP_DETOUR = 1.3;                             // 步行绕行系数（直线 → 实际路径）
 var TP_PLATFORM = 60;                            // 换乘进出站/站台步行（秒）
-var TP_XFER_RADIUS = 400;                        // 站间步行换乘的最大直线距离（米）
-/* 站点线路表区域检索：一次 PlaceSearch 最多回 pageSize 条 POI，而地铁站 POI 里八成是
- * 「X号口」「出入口」。实测陆家浜路周边 420m 只回 8 条、全是同一个站的出入口，即一次
- * 请求实际只覆盖 1 个站；放到 1200m + pageSize 50 后同一次请求能覆盖 5~7 个站。覆盖判断
- * 用「实际返回的最远距离」而不是查询半径，避免「以为查过了」把整片站点漏掉。 */
-var TP_AREA_RADIUS = 1200;                       // 站点线路表区域检索半径（米）
+var TP_XFER_RADIUS = 600;                        // 站间步行换乘的最大直线距离（米）
+/* 站点线路表区域检索：一次 PlaceSearch 最多回 pageSize 条 POI，而空关键字 + 150500 的
+ * 结果里八成是「X号口」「出入口」。实测 JS API 的 children=1 并不会把出入口聚合掉，
+ * 但 keyword 设为「地铁站」只返回父站（人民广场(地铁站) 等），每条结果都带完整线路表。
+ * 半径按起点密度自适应：密集区 2000m，稀疏区 3000m；覆盖仍按实际最远距离计算。 */
+var TP_AREA_RADIUS = 2000;                       // 站点线路表区域检索半径（密集区，米）
+var TP_AREA_RADIUS_SPARSE = 3000;                // 起点附近地铁站稀疏时的检索半径（米）
+var TP_AREA_SPARSE_STATIONS = 5;                 // 起点步行范围内唯一地铁站少于此数视为稀疏
+var TP_METRO_KEYWORD = '地铁站';                  // 只召回父站，避开出入口 POI
+var TP_AREA_DRY_STOP = 4;                        // 地铁圈连续多少次区域检索没带出新线路就停止补查
 var TP_AREA_PAGE = 50;                           // PlaceSearch 单页条数（JSAPI 2.0 支持 50）
 var TP_AREA_COVER_MIN = 500;                     // 覆盖半径下限：返回 1~2 条时别几百米就重查一遍
 var TP_AREA_COVER_PAD = 200;                     // 覆盖半径在实际最远站之外留的缓冲（米）
-// 兜底先验（含停站）：只有该线路没学到任何导航样本时才用，值取上海地铁/公交的中位水平
-var TP_SPEED = { SUBWAY: 35, BUS: 12 };
+/* 非编号轨道线无法按编号枚举，站点地址也不一定覆盖（浦江线只在 8 号线终点沈杜公路
+ * 换乘，区域检索未必撒到那里）。按城市列出已知专名线路，每圈补查一次；命中 30 天
+ * 线路缓存后不耗额度。线路表有三层来源，后者覆盖前者的同名条目：
+ *   1. 页面内置兜底（浦江线/市域机场线），special-lines.json 缺失时也能用；
+ *   2. special-lines.json —— tools/fetch_metroman_lines.py 从 metroman.cn 抓取全国
+ *      48 个城市页生成的专名线路（亦庄线/昌平线/S1线/有轨电车/APM/云巴/S 线…）；
+ *   3. 用户在「补充线路」输入框里加的本机条目（localStorage），同名可覆盖查询名。
+ * 名字与 LineSearch 请求串不一致的条目带 query（成都 S3资阳线 → 资阳线、
+ * 温州/台州/贵阳 S1线 → S1、上海市域机场线 → 机场线）；缓存键与线路键仍用规范名。
+ * 未开通的嘉闵线等不要提前收录——查不到会每圈白花一次请求。
+ * 市域机场线（上海轨道交通市域线机场联络线）在站点地址与导航里写作「市域机场线」，
+ * 但 LineSearch 只认短名「机场线」（用全名查返回 no_data），别名只替换实际请求串，
+ * 站点 address 与导航里的「市域机场线」才能落到同一条线上。 */
+var TP_NAMED_LINES = { '上海': ['浦江线', '市域机场线'] };
+var TP_LINE_QUERY_ALIAS = { '市域机场线': '机场线', '机场联络线': '机场线' };
+
+/* 城市名归一：站点 POI 的 cityname 会带「市/特别行政区/自治州」，线路表按简称建键 */
+function tpCityNorm(city) {
+    return String(city || '').replace(/\s+/g, '')
+        .replace(/(特别行政区|自治州|地区|市|盟|自治县|县)$/, '');
+}
+/* 专名线路名归一：只用于「站点地址 / 线路表 / 输入框」互认，不参与速度键，所以
+ * 可以比 tpLineNorm 更宽松——去掉任意位置的「地铁/轨道交通」（佛山地铁2号线 ↔
+ * 佛山2号线）、方向后缀（(莘庄--富锦路)）与分期段（(二期)），其余括号只当写法差异：
+ * S3(资阳)线 ↔ S3资阳线、有轨电车蓉2号线(支线) ↔ …支线。
+ * 环线运营名带「内圈/外圈」（松江有轨电车2号线内圈），并回主线避免重复加载。 */
+function tpNameLoose(name) {
+    return String(name || '').replace(/\s+/g, '')
+        .replace(/地铁|轨道交通/g, '')
+        .replace(/[（(][^（）()]*(?:--|—|～|~|至)[^（）()]*[）)]/g, '')
+        .replace(/[（(](?:一期|二期|三期|四期|五期|[^（）()]*段)[）)]/g, '')
+        .replace(/[（）()]/g, '')
+        .replace(/(内圈|外圈)$/, '');
+}
+/* 去掉结尾的括号组（支持嵌套）：「18号线(莘庄--富锦路)」
+ * 「地铁3号线(成都医学院(新都校区)--双流西站)」都要剥掉；
+ * 「S3(资阳)线」这种括号在名字中间的写法必须保留。 */
+function tpStripTailParens(name) {
+    var t = String(name || '');
+    for (;;) {
+        var last = t.charAt(t.length - 1);
+        if (last !== ')' && last !== '）') break;
+        var depth = 0, open = -1;
+        for (var i = t.length - 1; i >= 0; i--) {
+            var ch = t.charAt(i);
+            if (ch === ')' || ch === '）') depth++;
+            else if (ch === '(' || ch === '（') {
+                depth--;
+                if (depth === 0) { open = i; break; }
+            }
+        }
+        if (open < 0) break;
+        t = t.slice(0, open);
+    }
+    return t;
+}
+var TP_SPECIAL_CITY = {};                       // 城市 → [{n: 规范名, q: 查询名, a: 别名, ks: 归一键}]
+var TP_EXTRA_LINES_KEY = 'house_tool_extra_lines';
+var TP_EXTRA_LINES = loadJson(TP_EXTRA_LINES_KEY, []);
+if (!Array.isArray(TP_EXTRA_LINES)) TP_EXTRA_LINES = [];
+// localStorage 可能被手改/旧版本写坏：只保留形状完整的条目
+TP_EXTRA_LINES = TP_EXTRA_LINES.filter(function (e) { return e && e.c && e.n; });
+var TP_SPECIAL_BUNDLE = null;
+
+function tpSpecialAdd(city, name, query, alias) {
+    var c = tpCityNorm(city);
+    var n = String(name || '').replace(/\s+/g, '');
+    if (!c || !n) return;
+    var list = TP_SPECIAL_CITY[c] || (TP_SPECIAL_CITY[c] = []);
+    var e = null;
+    for (var i = 0; i < list.length; i++) { if (list[i].n === n) { e = list[i]; break; } }
+    if (!e) { e = { n: n, q: '', a: '' }; list.push(e); }
+    if (query) e.q = String(query).replace(/\s+/g, '');
+    if (alias) e.a = String(alias).replace(/\s+/g, '');
+    e.ks = [];
+    [e.n, e.a, e.q].forEach(function (x) {
+        var k = tpNameLoose(x);
+        if (k && e.ks.indexOf(k) < 0) e.ks.push(k);
+    });
+}
+/* 三层合并成最终表；TP_NAMED_LINES 仍是「城市 → 规范名数组」，建圈逻辑只认它 */
+function tpRebuildSpecialLines() {
+    TP_SPECIAL_CITY = {};
+    tpSpecialAdd('上海', '浦江线');
+    tpSpecialAdd('上海', '市域机场线', TP_LINE_QUERY_ALIAS['市域机场线'], '机场联络线');
+    if (TP_SPECIAL_BUNDLE && TP_SPECIAL_BUNDLE.cities) {
+        Object.keys(TP_SPECIAL_BUNDLE.cities).forEach(function (c) {
+            (TP_SPECIAL_BUNDLE.cities[c] || []).forEach(function (e) {
+                if (e && e.name) tpSpecialAdd(c, e.name, e.query, e.alias);
+            });
+        });
+    }
+    TP_EXTRA_LINES.forEach(function (e) {
+        if (e && e.c && e.n) tpSpecialAdd(e.c, e.n, e.q, e.a);
+    });
+    TP_NAMED_LINES = {};
+    Object.keys(TP_SPECIAL_CITY).forEach(function (c) {
+        TP_NAMED_LINES[c] = TP_SPECIAL_CITY[c].map(function (e) { return e.n; });
+    });
+    _tpAlgoSig = null;      // 专名表变了，几何签名必须失效（新圈才会带新线路重算）
+    tpRefreshExtraChips();
+}
+function tpSpecialEntry(city, name) {
+    var list = TP_SPECIAL_CITY[tpCityNorm(city)];
+    if (!list) return null;
+    var k = tpNameLoose(name);
+    if (!k) return null;
+    for (var i = 0; i < list.length; i++) {
+        if (list[i].ks && list[i].ks.indexOf(k) >= 0) return list[i];
+    }
+    return null;
+}
+function tpSpecialQuery(city, name) {
+    var e = tpSpecialEntry(city, name);
+    return e && e.q ? e.q : '';
+}
+/* LineSearch 实际请求串：专名表条目的 query 优先，其次是无歧义的全局别名 */
+function tpQueryAlias(city, name) {
+    var q = tpSpecialQuery(city, name);
+    return q || TP_LINE_QUERY_ALIAS[name] || '';
+}
+/* 专名表指纹进 tpAlgoSig：改了表/加了线路，旧几何自动失效 */
+function tpSpecialSig() {
+    var parts = [];
+    Object.keys(TP_SPECIAL_CITY).sort().forEach(function (c) {
+        TP_SPECIAL_CITY[c].forEach(function (e) { parts.push(c + ':' + e.n + '>' + e.q); });
+    });
+    return parts.join(';');
+}
+
+/* ============ 补充线路输入框 ============
+ * 一行「城市:线路名」，城市省略时用当前起点城市；「=查询名」显式指定请求串。
+ * 条目写 localStorage 并进入 tpAlgoSig，只影响新建/刷新的圈（旧圈按保存签名命中）。 */
+function tpCurrentCity() {
+    // 优先取当前选中的起点（跨城时 cityName 可能还是上一次 IP 定位的城市）
+    var sel = document.getElementById('circleCompany');
+    var id = sel && sel.value;
+    if (id && companies[id] && companies[id].city) return companies[id].city;
+    var keys = Object.keys(companies);
+    for (var i = 0; i < keys.length; i++) {
+        if (companies[keys[i]] && companies[keys[i]].city) return companies[keys[i]].city;
+    }
+    return cityName || '';
+}
+function tpParseExtraLine(raw) {
+    var s = String(raw || '').trim();
+    if (!s) return null;
+    var explicit = false, query = '';
+    var eq = s.indexOf('=');
+    if (eq > 0) {
+        query = s.slice(eq + 1).replace(/\s+/g, '');
+        s = s.slice(0, eq).trim();
+        explicit = !!query;
+    }
+    var city = '', name = s;
+    var m = /^([^:：,，]+)[:：,，]\s*(.+)$/.exec(s);
+    if (m) { city = m[1].trim(); name = m[2].trim(); }
+    if (!city) city = tpCurrentCity();
+    if (!city || !name || /[:：]/.test(name)) return null;
+    var e = tpSpecialEntry(city, name);
+    return {
+        c: tpCityNorm(city),
+        n: e ? e.n : name.replace(/\s+/g, ''),
+        q: explicit ? query : (e ? e.q : ''),
+        a: e ? e.a : name.replace(/\s+/g, ''),
+        explicit: explicit
+    };
+}
+function tpAddExtraLine() {
+    var inp = document.getElementById('extraLineInput');
+    if (!inp) return;
+    var e = tpParseExtraLine(inp.value);
+    if (!e) { toast('格式：城市:线路名，如 成都:S3资阳线'); return; }
+    var cur = tpSpecialEntry(e.c, e.n);
+    if (cur && !e.explicit) {
+        toast('「' + e.c + '·' + cur.n + '」已内置，直接建圈即可');
+        inp.value = '';
+        return;
+    }
+    TP_EXTRA_LINES = TP_EXTRA_LINES.filter(function (x) {
+        return !(x && tpCityNorm(x.c) === e.c && String(x.n || '').replace(/\s+/g, '') === e.n);
+    });
+    TP_EXTRA_LINES.push({ c: e.c, n: e.n, q: e.q, a: e.a });
+    saveJson(TP_EXTRA_LINES_KEY, TP_EXTRA_LINES);
+    tpRebuildSpecialLines();
+    inp.value = '';
+    toast('已加入「' + e.c + '·' + e.n + '」' + (e.q ? '（查询名 ' + e.q + '）' : '') + '，新建/刷新圈生效');
+}
+function tpRemoveExtraLine(idx) {
+    if (idx < 0 || idx >= TP_EXTRA_LINES.length) return;
+    var e = TP_EXTRA_LINES[idx];
+    TP_EXTRA_LINES.splice(idx, 1);
+    saveJson(TP_EXTRA_LINES_KEY, TP_EXTRA_LINES);
+    tpRebuildSpecialLines();
+    toast('已移除「' + tpCityNorm(e.c) + '·' + e.n + '」');
+}
+function tpRefreshExtraChips() {
+    var box = document.getElementById('extraLineList');
+    if (!box) return;
+    box.innerHTML = '';
+    if (!TP_EXTRA_LINES.length) { box.style.display = 'none'; return; }
+    box.style.display = '';
+    TP_EXTRA_LINES.forEach(function (e, i) {
+        var sp = document.createElement('span');
+        sp.className = 'chip';
+        sp.style.cssText = 'display:inline-flex;align-items:center;gap:4px;padding:2px 6px;' +
+            'margin:3px 4px 0 0;font-size:11px;border-radius:4px;background:#eef2ff;color:#3730a3';
+        sp.textContent = tpCityNorm(e.c) + '·' + e.n;
+        var x = document.createElement('button');
+        x.textContent = '×';
+        x.title = '移除这条补充线路';
+        x.style.cssText = 'background:none;border:none;padding:0;margin:0;height:auto;' +
+            'line-height:1;font-size:13px;color:#6366f1;cursor:pointer';
+        x.onclick = function () { tpRemoveExtraLine(i); };
+        sp.appendChild(x);
+        box.appendChild(sp);
+    });
+}
+(function initExtraLineInput() {
+    var inp = document.getElementById('extraLineInput');
+    var btn = document.getElementById('extraLineBtn');
+    if (!inp || !btn) return;
+    btn.onclick = tpAddExtraLine;
+    inp.onkeydown = function (e) {
+        if (e.key === 'Enter') { e.preventDefault(); tpAddExtraLine(); }
+    };
+})();
+tpRebuildSpecialLines();
+/* 手抓的线路表随页面部署；file:// 或未部署时静默降级为内置两条 */
+fetch('special-lines.json')
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (data) {
+        if (!data || !data.cities) return;
+        TP_SPECIAL_BUNDLE = data;
+        tpRebuildSpecialLines();
+    })
+    .catch(function () { /* 静默：保持内置表 */ });
 /* 逐线速度学习：Transfer 单线 segment 的 `sg.time` **含等这一班车的候车**——
  * 实测同一段陆家浜路→杨高中路（9号线 7.42km）在 08:00/08:06/18:00 分别是
  * 1020/900/870 秒；差的那 150 秒就是候车。候车是**加性固定开销**（t = d/v + W），
  * 不随距离增长，所以短区间摊得狠：18号线 6.1km 样本 raw 26.9km/h、22.5km 样本
  * raw 39.2km/h，扣同一个 150 秒会把长区间系统性高估、短区间仍偏低。
- * v4 存原始样本（含出发时段桶），用 Theil-Sen 同时估 v 与 W，并且：
+ * 另一项加性开销是**每站停站与加减速**（t = W + d/v_run + hop×h）：同样 60km/h
+ * 运行速度，1km 站间距的有效旅速约 33km/h，3km 站间距约 47km/h。只学一个含停站
+ * 均速时，样本站距小的线路会学慢、站距大的会学快；把该均速套到整条线，市区段偏快、
+ * 郊区段偏慢，圈因此从市区出发偏小、从郊区出发偏大。故 v5 起：
+ *   - 样本存 [米, 原始秒, 时段桶, 区间数]，区间数取 Transfer 的 via_num+1；
+ *   - 拟合前先扣掉 hop×区间数，Theil-Sen 的斜率是**运行速度**，截距才是候车；
+ *   - 建图时每过一个站间区间加一次制式罚时，不再用均速一把套到底。
+ * 运行速度用 Theil-Sen 稳健斜率，并且：
  *   - **直接用稳健斜率折算 v**，不再用全部样本做距离加权，避免单个长区间离群值翻盘；
  *   - 距离跨度不足时退回按样本中位数估速，至少不让单个离群样本主导；
  *   - 候车优先按当前出发时段桶估，样本不足才用全线中位数，最后夹到该制式上限；
  *   - 建图使用逐线候车，而不是所有线路都固定 150 秒。
  * 口径带版本号，改口径时旧样本整体作废，否则新旧混算永远调不回来。 */
-var TP_SPEED_VER = 4;                                     // 1=含候车, 2=固定扣候车, 3=回归, 4=稳健斜率+时段候车+制式
-/* 速度制式与学习参数。普通地铁、磁浮、轻轨的旅行速度相差一个数量级，不能共用
- * SUBWAY=[25,120] 一套范围：磁浮约 200km/h 会被上限拒绝后退回 35，轻轨 20~25km/h
- * 会被下限拒绝后反而退回更快的 35，两种都直接扭曲等时圈。 */
+var TP_SPEED_VER = 5;                                     // 1=含候车, 2=固定扣候车, 3=回归, 4=稳健斜率+时段候车+制式, 5=运行速度+每站罚时
+/* 速度制式与学习参数。普通地铁、市域铁路、磁浮、轻轨的旅行速度相差一个数量级，
+ * 不能共用 SUBWAY=[25,120] 一套范围：磁浮约 200km/h 运行速度会被普通地铁上限拒绝后退回 50；
+ * 市域机场线初期 59km/40min（约 89km/h）会被 50 的 prior 严重低估；轻轨 20~25km/h
+ * 会被下限拒绝后反而退回更快的 50，三种都直接扭曲等时圈。
+ * prior/range 是**运行速度**（不含停站与候车）；hop 是每个站间区间的停站+加减速
+ * 罚时（秒），dwell 是其中**终点站停站**的部分。拟合时扣 hop×区间数，截距会少掉
+ * 一个 dwell（终点站停站不计入乘客乘车时间），故候车要加回 dwell、建图时每趟车
+ * 减一次 dwell；否则发车间隔短的线路会把真实候车估低 30 秒，甚至跌破 waitMin 被
+ * 误判成「样本不含候车」。地铁 45s ≈ 停站 30s + 加减速 15s；公交站距短、停站快，
+ * 取 30s（停站 20s + 加减速 10s）。逐线只学运行速度，罚时按制式取常数——
+ * 3 参数逐线回归在 4~8 个样本上不可辨识，硬拟合会把单站异常放大成整条线的偏差。 */
 var TP_SPEED_SPEC = {
-    SUBWAY:    { range: [25, 120], raw: [12.5, 180], prior: 35,  wait: 150, waitMax: 420, learnMin: 3000 },
-    MAGLEV:    { range: [80, 300], raw: [40, 450],   prior: 180, wait: 420, waitMax: 900, learnMin: 3000 },
-    LIGHTRAIL: { range: [15, 40],  raw: [7.5, 60],   prior: 25,  wait: 180, waitMax: 480, learnMin: 2000 },
-    BUS:       { range: [4, 30],   raw: [2, 45],     prior: 12,  wait: 240, waitMax: 480, learnMin: 3000 }
+    SUBWAY:    { range: [25, 120], raw: [12.5, 180], prior: 50,  wait: 150, waitMin: 60,  waitMax: 420, learnMin: 3000, hop: 45, dwell: 30 },
+    REGIONAL:  { range: [35, 180], raw: [20, 220],   prior: 120, wait: 420, waitMin: 120, waitMax: 900, learnMin: 3000, hop: 50, dwell: 35 },
+    // 长沙磁浮约 57km/h、北京 S1 约 30km/h：下限卡在 80 会把慢速磁浮的样本全部拒掉，
+    // 整条线退回 220 的上海磁浮先验，圈会大得离谱。
+    MAGLEV:    { range: [25, 300], raw: [15, 450],   prior: 220, wait: 420, waitMin: 120, waitMax: 900, learnMin: 3000, hop: 40, dwell: 25 },
+    LIGHTRAIL: { range: [15, 45],  raw: [7.5, 60],   prior: 30,  wait: 180, waitMin: 60,  waitMax: 480, learnMin: 2000, hop: 30, dwell: 20 },
+    // 普通公交：运行速度上限 45。机场大巴/高速/城际/BRT 另走 EXPRESSBUS，
+    // 不能把普通公交的上限一起放宽——一条误标的高速样本会把整条市区线拉到 60km/h。
+    BUS:       { range: [4, 45],   raw: [2, 50],     prior: 18,  wait: 240, waitMin: 60,  waitMax: 480, learnMin: 3000, hop: 30, dwell: 20 },
+    // 机场大巴/高速专线实测约 60km/h，普通公交先验 18 会把它们算慢一截
+    EXPRESSBUS:{ range: [15, 80],  raw: [8, 100],    prior: 35,  wait: 300, waitMin: 60,  waitMax: 900, learnMin: 3000, hop: 30, dwell: 20 },
+    // 轮渡班次稀疏（候车约 15 分钟）、航速约 10km/h；按公交 240s 候车会把班次间隙
+    // 平摊掉，短途航线被显著算快。hop/dwell 为 0：没有站间停站与加减速。
+    FERRY:     { range: [3, 40],   raw: [1.5, 50],   prior: 10,  wait: 900, waitMin: 300, waitMax: 1800, learnMin: 500, hop: 0, dwell: 0 }
 };
+/* 公交类制式：都要按时段分桶学速度，薄样本都只扣最小候车。 */
+function tpBusLike(cls) {
+    return cls === 'BUS' || cls === 'EXPRESSBUS';
+}
+/* 专名表线路的制式覆盖：名字里没有「轻轨/有轨/磁浮」字样的轨道线会被默认成普通
+ * 地铁，金山铁路（约 80km/h）被低估、香港轻铁（约 30km/h）被高估都会直接扭曲圈。
+ * 键为「城市|规范名」，城市用 tpCityNorm 归一。 */
+var TP_SPECIAL_CLASS = {
+    '上海|金山铁路': 'REGIONAL',
+    '香港|机场快线': 'REGIONAL',
+    '香港|轻铁线': 'LIGHTRAIL',
+    '大连|201路': 'LIGHTRAIL',
+    '大连|202路': 'LIGHTRAIL',
+    '长春|G54路': 'LIGHTRAIL',
+    '长春|G55路': 'LIGHTRAIL',
+    '北京|西郊线': 'LIGHTRAIL'
+};
+/* 磁浮没有逐线样本时的名称先验：长沙磁浮约 60km/h、北京 S1 约 30km/h。
+ * 其它磁浮（上海）继续用 220。 */
+function tpSpeedPriorFor(cityKey, cls, name) {
+    var spec = TP_SPEED_SPEC[cls] || TP_SPEED_SPEC.SUBWAY;
+    if (cls === 'MAGLEV') {
+        var nm = tpStripTailParens(name);
+        if (/长沙磁浮/.test(nm)) return 60;
+        if (/^S1线?$/.test(nm) && /北京/.test(tpCityNorm(cityKey || ''))) return 35;
+    }
+    return spec.prior;
+}
 var TP_SPEED_FIT_STABILITY = 1.35;                        // 留一斜率相对中位数的最大偏离；超过视为回归不稳
 var TP_SPEED_SAMPLES_MAX = 16;                            // 每条线路保留的原始样本数上限
 // 导航复核：所有可能进圈的站都参与，估值大的先查（最容易被高估的就是最远那批）
@@ -1061,6 +1454,18 @@ var TP_NAV_MID_REFINE_MAX = 6;
 // 它们既进不了近失池（est ≤ 目标），也进不了 navMid 疑点池，主波采样又可能抽不到，
 // 按未校准线路每组补一个最接近边界的，避免整条线系统性低估漏进圈
 var TP_NAV_UNCAL_REFINE_MAX = 6;
+/* 圈边内侧校准：近失池只收圈外站、三不管池只收未校准线路，都覆盖不到「线路已校准、
+ * 模型说在圈内」的边缘站。模型在这一段哪怕只偏快 10%（高峰公交速度、步行配速），
+ * 它们就会原样留在圈里——实测古北新城 08:30 纯地铁到芳甸路 71.8 分钟，模型只估到
+ * 60 附近；混乘方案（87路→9号线）反而只要 65.5，拿混乘时间校验地铁圈会误判。
+ * 每条线取「模型仍在内、离边界最近」的一个站补查，避免同线重复；只在目标时长的
+ * 85% 以内补，深在圈内的站不浪费请求（60 分钟圈约 51 分钟起）。斜穿城区时第一段
+ * 步行常被 1.3 绕行系数低估 5~10 分钟，92% 的窗口会漏掉模型 54 分钟这类站——高德
+ * 08:30 纯地铁实测向城路 74.6、世纪大道 66.8，向城路反而更晚，模型却可能把后者
+ * 核出圈、前者留下。
+ */
+var TP_NAV_EDGE_AUDIT_MAX = 10;
+var TP_NAV_EDGE_AUDIT_NEAR = 0.85;
 // 导航方案里出现、但线网没加载的线路：补 LineSearch 的上限。
 // 真实换乘路径已经证明「这条线能接上」，把它的站点写回线网比几何启发式可靠得多。
 var TP_MAX_NAV_LINES = 8;
@@ -1085,7 +1490,7 @@ var TP_MAX_LINE_BUS = 22;                        // 公交线路检索次数上�
  * 漏掉 15 号线，双柏路因此根本不在节点表里，圈再怎么调都覆盖不到）。缺哪号就补查哪号，
  * 一次 LineSearch 拿到整条线站序，比盲查区域便宜得多；沿途换乘站直接写回已知线路，
  * 第二遍松弛就能传播过去。 */
-var TP_MAX_METRO_GAPS = 10;                      // 编号缺口补线上限（每条 1 次 LineSearch，缓存命中不耗）
+var TP_MAX_METRO_GAPS = 20;                      // 编号缺口补线上限（每条 1 次 LineSearch，缓存命中不耗）
 // 公交站线路表补查：公交线路在中途交叉，只从起点附近取线路永远发现不了横向换乘线
 // （实测三湘海尚→宝华城市花园要 151 路换 108 路，108 路只在远端才接得上）。
 // 首遍收敛后按「单线路 + 可达且留有余量 + 离起点远」挑少量公交站补查，独立预算；
@@ -1222,13 +1627,15 @@ var tpLineCache = tpMakeLzCache('house_tool_transit_line_cache', 160, 30 * 24 * 
  * 30 天内不再盲试不存在的线（19/20 这类），也保证每圈都能补齐已知最大编号内的空号。 */
 var TP_METRO_MAX_KEY = 'house_tool_metro_max';
 var TP_METRO_MAX_TTL = 30 * 24 * 3600 * 1000;
+var TP_METRO_NONE_TTL = 7 * 24 * 3600 * 1000;   // 「该编号确实没有线路」的负面缓存，7 天后重试
 var tpMetroMax = loadJson(TP_METRO_MAX_KEY, {});
 if (!tpMetroMax || typeof tpMetroMax !== 'object') tpMetroMax = {};
 
 /* ---------- 逐线速度表（导航反算，跨会话复用） ----------
- * 键 = 城市|速度制式|线路，值 = {v: 口径, s: [[米, 原始秒, 出发时段桶], ...], ts: 时间戳}。
- * 存原始样本而非累计值，才能用回归把「候车（加性）」与「旅速（乘性）」分开。
- * 样本超过上限时丢最旧的一半，避免运营图调整后老数据永久霸占。 */
+ * 键 = 城市|速度制式|线路，值 = {v: 口径, s: [[米, 原始秒, 出发时段桶, 区间数], ...], ts}。
+ * 存原始样本而非累计值，才能用回归把「候车（加性）」「停站罚时（按站数）」「运行速度
+ * （乘性）」分开。区间数由导航段的 via_num+1 得到；样本超过上限时丢最旧的一半，
+ * 避免运营图调整后老数据永久霸占。 */
 var TP_SPEED_CACHE_KEY = 'house_tool_transit_line_speed';
 var TP_SPEED_CACHE_MAX = 400;
 var TP_SPEED_CACHE_TTL = 60 * 24 * 3600 * 1000;
@@ -1251,30 +1658,98 @@ var tpSpeedDirty = tpSpeedDropped > 0;
  * 的写法不同（「地铁18号线」vs「18号线」），不归一就永远学不到同一行。
  * 「磁浮线」保留「磁浮」，否则会被归一成只剩一个「线」字；「磁悬浮线」统一成
  * 「磁浮线」，保证 Transfer 与 LineSearch 的写法能落到同一键。 */
-function tpLineNorm(name) {
-    return String(name || '').replace(/\s+/g, '')
+function tpLineNorm(name, cityKey) {
+    var raw = String(name || '');
+    /* 有城市时先查专名表：S3(资阳)线 / 资阳线 / S3资阳线 必须落到同一个速度键，
+     * 否则同一条线会按多种写法各存一份样本。没有城市不能查表——S1线 在各城含义不同。 */
+    if (cityKey) {
+        var se = tpSpecialEntry(cityKey, raw);
+        if (se) return se.n;
+    }
+    var nm = raw.replace(/\s+/g, '')
         .replace(/^(地铁|轨道交通)/, '')
         .replace(/^磁悬浮(?=线)/, '磁浮')
+        /* 支线是独立运营的线路，不能和主线共用一份速度：括号里是「支线」时保留后缀。
+         * 专名表命中时上面已经返回规范名（有轨电车蓉2号线支线），这里兜底非表内写法。 */
+        .replace(/[（(](支线[一二三四五六七八九十\d]*)[）)]\s*$/, '#$1')
         .replace(/[（(].*$/, '');
+    /* 市域机场线 = 机场联络线，高德 LineSearch 与 Transfer 可能各用一种写法；
+     * 不统一会让导航学到的速度落不到建图用的键上。 */
+    return /市域机场线|机场联络线/.test(nm) ? '市域机场线' : nm;
+}
+/* 市域铁路（上海机场联络线/市域机场线、未来的市域嘉闵线等）名字里没有「地铁/轨道」，
+ * 高德还可能把它标成 RAILWAY/BUS。只认「市域」前缀与「机场联络线」这类无歧义写法，
+ * 不匹配泛化的「铁路」——京沪高铁等国家铁路混进地铁圈会凭空造出快速通道。
+ * 「市域公交」「市域1路」是公交线路名，不能算轨道；上海现在还有一条叫「嘉闵线」
+ * 的公交线路，裸名同样不能匹配，未来市域铁路开通后高德会写成「市域嘉闵线」。 */
+function tpRegionalName(name, type) {
+    return /市域(?!公交|巴士|\d)|机场联络线/.test(String(name || '') + String(type || ''));
+}
+/* 高德把公交也塞进 LineSearch，type 写「普通公交/公交线路」。类型已经明说是公交，
+ * 名字再像轨道也不能按轨道建图。 */
+function tpBusType(type) {
+    return /公交|巴士|轮渡|摆渡|BRT/i.test(String(type || ''));
+}
+/* 「接驳线/短驳」是接驳公交的名字，轨道线不会这么叫。 */
+function tpBusName(name) {
+    return /接驳线|接驳专线|短驳/i.test(tpStripTailParens(name));
 }
 /* 轨道关键词是“是否按轨道建图”的判据；注意高德官方 transit_mode 还有 METRO_RAIL，
- * 不能只认 SUBWAY。RAILWAY 是火车，不是城市轨道，这里不把它当轨道。 */
+ * 不能只认 SUBWAY。RAILWAY 通常是火车，单看 transit_mode 不能当轨道（市域铁路的
+ * RAILWAY 由 navSegModeKey 按线路名另行识别）。
+ * 浦江线是胶轮 APM，名字里没有「地铁/轨道」，高德还可能把它标成 BUS；不在这里
+ * 显式识别，整条线会被当成公交，在地铁圈里直接丢掉。
+ * 方向后缀里会混进站名（实测「857路(中山公园地铁站--金汇南路吴中路)」「陆家嘴金融城
+ * 4路(陆家嘴地铁站--东绣路锦和路)」），不剥掉就会把普通公交当成 45km/h 的地铁建进
+ * 线网——地铁圈凭空多出跨城快速通道，比漏一条线更糟。 */
 function tpRailName(name, type) {
-    return /地铁|轨道|轻轨|单轨|有轨电车|导轨式|磁浮|磁悬浮/.test(String(name || '') + String(type || ''));
+    if (tpBusType(type) || tpBusName(name)) return false;
+    var nm = tpStripTailParens(name);
+    return /地铁|轨道|轻轨|单轨|有轨电车|导轨式|磁浮|磁悬浮|浦江线|胶轮|APM|云巴|空轨/i
+        .test(nm + String(type || '')) || tpRegionalName(nm, type);
 }
-/* 速度制式比建图方式更细：磁浮与轻轨都按轨道建图，但旅速范围完全不同。
+/* 速度制式比建图方式更细：磁浮、市域铁路与轻轨都按轨道建图，但旅速范围完全不同。
  * 线路名与 type 一起看：高德实际会返回「磁浮线 / 磁悬浮列车线路」，
  * 也有城市把磁浮命名为「机场线」，只看名字会漏掉。 */
 function tpSpeedClass(mode, name, type) {
-    var label = String(name || '') + String(type || '');
+    /* 轮渡按公交站建图（高德类型也写轮渡/摆渡），但班次与航速与公交完全不同：
+     * 必须在 tpBusType 的「轮渡/摆渡 → BUS」之前识别出来。 */
+    if (/轮渡|渡船|水上巴士|客轮/.test(tpStripTailParens(name) + String(type || ''))) return 'FERRY';
+    // 类型/名字已判定是公交时，即使名字里带「地铁X号线」也按公交速度
+    var busLabel = tpStripTailParens(name) + String(type || '');
+    // 机场大巴/高速专线/城际/BRT 运行速度可达 50~70km/h；普通公交仍按 BUS 的
+    // 45 上限，避免一条误标的高快样本把整条市区线拉快。只认强信号，不把普通
+    // 「XX快线」都当高速线（部分城市用它命名站站停线路）。
+    if ((mode === 'BUS' || tpBusType(type) || tpBusName(name)) &&
+        /机场大巴|机场巴士|机场专线|机场快线|空港快线|高速|城际|BRT|快速公交/i.test(busLabel)) {
+        return 'EXPRESSBUS';
+    }
+    if (tpBusType(type) || tpBusName(name)) return 'BUS';
+    var label = tpStripTailParens(name) + String(type || '');
     if (/磁浮|磁悬浮/.test(label)) return 'MAGLEV';
-    if (/有轨电车|轻轨|单轨|导轨式/.test(label)) return 'LIGHTRAIL';
+    // 浦江线/APM 胶轮捷运、云巴/空轨旅速约 25~30km/h，与轻轨同档，不能套普通地铁 25~120
+    if (/浦江线|胶轮|APM|有轨电车|轻轨|单轨|导轨式|云巴|空轨/i.test(label)) return 'LIGHTRAIL';
+    // 市域机场线初期约 89km/h，普通地铁运行速度先验 50 会把圈画小
+    if (tpRegionalName(name, type)) return 'REGIONAL';
     return mode === 'BUS' ? 'BUS' : 'SUBWAY';
 }
+/* 制式判定的统一入口：先查「城市|规范名」覆盖表（专名线路），再走名称/类型规则。
+ * 建图、逐线学习、站点地址判轨都必须走这里，否则同一线路会在学习侧算普通地铁、
+ * 建图侧算专名制式，速度存了也查不到。 */
+function tpSpeedClassFor(cityKey, mode, name, type) {
+    if (!(tpBusType(type) || tpBusName(name))) {
+        var city = tpCityNorm(cityKey || '');
+        var nm = tpStripTailParens(name);
+        var cls = TP_SPECIAL_CLASS[city + '|' + nm] ||
+            TP_SPECIAL_CLASS[city + '|' + tpLineNorm(name, cityKey)];
+        if (cls) return cls;
+    }
+    return tpSpeedClass(mode, name, type);
+}
 function tpSpeedKeyInfo(cityKey, mode, name, type) {
-    var nm = tpLineNorm(name);
+    var nm = tpLineNorm(name, cityKey);
     if (!cityKey || !nm) return null;
-    var cls = tpSpeedClass(mode, name, type);
+    var cls = tpSpeedClassFor(cityKey, mode, name, type);
     return { key: cityKey + '|' + cls + '|' + nm, cls: cls };
 }
 function tpMedian(list) {
@@ -1282,6 +1757,45 @@ function tpMedian(list) {
     var a = list.slice().sort(function (x, y) { return x - y; });
     var m = a.length >> 1;
     return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
+}
+/* 加权中位数：薄样本反推运行速度时按「有效乘车秒」加权，长区间比短区间可信。 */
+function tpWeightedMedian(vals, weights) {
+    var pairs = [], total = 0;
+    for (var i = 0; i < vals.length; i++) {
+        if (!isFinite(vals[i]) || !(weights[i] > 0)) continue;
+        pairs.push([vals[i], weights[i]]);
+        total += weights[i];
+    }
+    if (!pairs.length) return NaN;
+    pairs.sort(function (a, b) { return a[0] - b[0]; });
+    var acc = 0;
+    for (var j = 0; j < pairs.length; j++) {
+        acc += pairs[j][1];
+        if (acc >= total / 2) return pairs[j][0];
+    }
+    return pairs[pairs.length - 1][0];
+}
+/* 每站罚时（秒/站间区间）：停站 + 加减速损失。运行速度按线学，罚时按制式取常数——
+ * 逐线 3 参数回归在 4~8 个样本上不可辨识，硬拟合会把单个异常站放大成整条线的偏差。 */
+function tpSpeedHopSec(cls) {
+    var spec = TP_SPEED_SPEC[cls] || TP_SPEED_SPEC.SUBWAY;
+    return Number(spec.hop) || 0;
+}
+/* 每站罚时里属于「停站」的部分：拟合的截距是 W−dwell（终点站停站不计入乘车），
+ * 候车要把它加回来，建图时每趟车减一次。 */
+function tpSpeedDwellSec(cls) {
+    var spec = TP_SPEED_SPEC[cls] || TP_SPEED_SPEC.SUBWAY;
+    return Number(spec.dwell) || 0;
+}
+/* 把导航样本的原始乘车秒换算成「纯运行秒」：t' = t − 每站罚时 × 区间数。
+ * 之后 Theil-Sen 的斜率就是运行速度的倒数，截距才是候车。 */
+function tpSpeedAdjSamples(samples, hopSec) {
+    var out = [];
+    for (var i = 0; i < samples.length; i++) {
+        var s = samples[i];
+        out.push([s[0], s[1] - hopSec * (Number(s[3]) || 0), s[2]]);
+    }
+    return out;
 }
 function tpPairSlopeMedian(samples, skip) {
     var slopes = [];
@@ -1297,6 +1811,7 @@ function tpPairSlopeMedian(samples, skip) {
     return slopes.length >= 3 ? tpMedian(slopes) : NaN;
 }
 /* Theil-Sen 回归：斜率取所有样本对的中位数，抗离群点。
+ * 传入的样本应已由 tpSpeedAdjSamples 扣掉每站罚时，斜率 = 1/运行速度。
  * 返回 {slope: 秒/米, wait: 截距秒}；样本太少、距离跨度不足或留一检验不稳返回 null。
  * 留一检验专门防小样本：4 个点里一个离群值能占一半样本对，仅靠中位数并不可靠。 */
 function tpSpeedFit(samples) {
@@ -1326,82 +1841,169 @@ function tpSpeedFit(samples) {
     return { slope: slope, wait: tpMedian(waits) };
 }
 /* 候车：优先使用当前出发时段桶的截距；同桶样本不足 3 个时退回全线中位数。
+ * 传入的样本是已扣停站罚时的运行秒，截距不再混入「平均每站停多久」。
  * 上限按制式设置（磁浮/低班次市域线可比普通地铁大得多），超限夹到上限而不是
- * 突然退回 150 秒——后者会让低班次线路在临界处少算好几分钟。 */
+ * 突然退回 150 秒——后者会让低班次线路在临界处少算好几分钟。
+ * learned 只在「候车确实由回归截距得出」时为真：负截距或低于该制式最小发车间隔
+ * 说明这段样本解释不了候车，退回制式先验后必须让偏差系数继续保守化，不能冒充已校准；
+ * 超上限只截断，仍算已校准。 */
 function tpSpeedWaitFor(samples, fit, bucket, spec) {
-    if (fit) {
-        var local = [];
-        for (var i = 0; i < samples.length; i++) {
-            if (bucket && samples[i][2] !== bucket) continue;
-            local.push(samples[i][1] - fit.slope * samples[i][0]);
-        }
-        var wait = local.length >= 3 ? tpMedian(local) : fit.wait;
-        if (!(wait >= 0)) return spec.wait;
-        return Math.min(wait, spec.waitMax);
+    if (!fit) return { wait: spec.wait, learned: false };
+    var local = [];
+    for (var i = 0; i < samples.length; i++) {
+        if (bucket && samples[i][2] !== bucket) continue;
+        local.push(samples[i][1] - fit.slope * samples[i][0]);
     }
-    return spec.wait;
+    // 截距是 W−dwell：终点站停站不计入乘客乘车时间，候车要把这一站加回来
+    var wait = (local.length >= 3 ? tpMedian(local) : fit.wait) + (Number(spec.dwell) || 0);
+    /* 候车小到不合常理（低于该制式最小发车间隔）通常说明样本时间不含候车，
+     * 此时不能用 0~20 秒冒充已校准，退回制式先验并让偏差系数保守化。 */
+    if (!(wait >= (spec.waitMin || 0))) return { wait: spec.wait, learned: false };
+    // 超上限只截到上限、仍算已校准：再乘一遍偏差系数会把低班次线路罚成 12 分钟候车
+    if (wait > spec.waitMax) return { wait: spec.waitMax, learned: true };
+    return { wait: wait, learned: true };
 }
-/* 从一条速度表记录算出可用信息。速度表与城市级先验共用，避免两套拟合逻辑漂移。 */
-function tpSpeedInfoFromEntry(e, cls, bucket) {
+/* 从一条速度表记录算出可用信息。速度表与城市级先验共用，避免两套拟合逻辑漂移。
+ * 样本先扣掉每站罚时再回归，所以 speed 是运行速度；截距是 W−dwell，
+ * tpSpeedWaitFor 会加回 dwell，返回的 wait 是纯候车。 */
+function tpSpeedInfoFromEntry(e, cls, bucket, waitPrior) {
     if (!e || e.v !== TP_SPEED_VER || !Array.isArray(e.s) || !e.s.length) return null;
     if (Date.now() - (e.ts || 0) > TP_SPEED_CACHE_TTL) return null;
     var samples = e.s;
     var spec = TP_SPEED_SPEC[cls] || TP_SPEED_SPEC.SUBWAY;
-    var fit = tpSpeedFit(samples);
-    var speed, wait, source = fit ? 'fit' : 'median';
+    var hopSec = tpSpeedHopSec(cls);
+    var adj = tpSpeedAdjSamples(samples, hopSec);
+    /* 公交按时段分桶：当前时段有样本时**只用同桶样本**估速度，哪怕只有 1~3 条。
+     * 旧逻辑同桶不足 4 条就退回全线回归，早高峰会套用平峰/夜间的 24km/h——实测
+     * 真实 15km/h 的早峰公交被估成 24（快 60%），而且标记 learned 后不再乘偏差系数，
+     * 整圈公交范围被画大。同桶薄样本走下面的保守估速（只扣 waitMin），宁可偏慢。
+     * 当前时段一条样本都没有时直接返回 null：改用同桶城市先验/制式先验，
+     * 不再拿另一时段的实测速度冒充本时段（早高峰套平峰速度正是最典型的偏快来源）。 */
+    var estSamples = samples, estAdj = adj;
+    if (tpBusLike(cls) && bucket) {
+        var localSamples = [], localAdj = [];
+        for (var l = 0; l < samples.length; l++) {
+            if (samples[l][2] === bucket) { localSamples.push(samples[l]); localAdj.push(adj[l]); }
+        }
+        if (!localSamples.length) return null;
+        estSamples = localSamples;
+        estAdj = localAdj;
+    }
+    var fit = tpSpeedFit(estAdj);
+    /* 薄样本只有 1~3 条时无法同时估 v 与 W，只能扣一个先验候车。用同城同制式
+     * 已拟合线路的候车中位数（零请求）比全局常数更贴近本地发车间隔。 */
+    var baseWait = (isFinite(waitPrior) && waitPrior > 0) ? waitPrior : spec.wait;
+    var speed, wait = baseWait, waitLearned = false, source = 'median';
     if (fit) {
         speed = 3.6 / fit.slope;
-        wait = tpSpeedWaitFor(samples, fit, bucket, spec);
+        var wi = tpSpeedWaitFor(estAdj, fit, bucket, spec);
+        wait = wi.wait;
+        waitLearned = wi.learned;
+        source = 'fit';
     } else {
-        var implied = [];
-        for (var i = 0; i < samples.length; i++) {
-            var eff = samples[i][1] - spec.wait;
-            if (eff > 30) implied.push(samples[i][0] / eff * 3.6);
+        var implied = [], weights = [];
+        /* 公交的薄样本（回归不稳）不能假设时间一定含候车：只扣最小候车，宁可把速度
+         * 估慢，也别让 1~3 个样本把公交估快。地铁/磁浮旅速稳定，仍按先验候车扣。
+         * 停站罚时按样本自己的区间数扣，终点站停站（dwell）再加回来；长区间权重更高。 */
+        var deduct = tpBusLike(cls) ? (spec.waitMin || 0) : baseWait;
+        var dwellSec = tpSpeedDwellSec(cls);
+        for (var i = 0; i < estSamples.length; i++) {
+            var eff = estSamples[i][1] - deduct - hopSec * (Number(estSamples[i][3]) || 0) + dwellSec;
+            if (eff > 60) {
+                implied.push(estSamples[i][0] / eff * 3.6);
+                weights.push(eff);
+            }
         }
-        speed = tpMedian(implied);
-        wait = spec.wait;
+        speed = tpWeightedMedian(implied, weights);
     }
     var bucketN = 0;
     for (var j = 0; j < samples.length; j++) if (samples[j][2] === bucket) bucketN++;
     if (!isFinite(speed) || speed < spec.range[0] || speed > spec.range[1]) return null;
     return {
         speed: speed, wait: wait, cls: cls, n: samples.length, bucketN: bucketN,
-        source: source, waitLearned: !!fit
+        source: source, waitLearned: waitLearned, hop: hopSec
     };
+}
+/* 只算「回归已经能定出候车」的线路，供城市候车先验用；不依赖 waitPrior，避免递归。 */
+function tpEntryFitWait(e, cls, bucket) {
+    if (!e || e.v !== TP_SPEED_VER || !Array.isArray(e.s) || !e.s.length) return 0;
+    var spec = TP_SPEED_SPEC[cls] || TP_SPEED_SPEC.SUBWAY;
+    var adj = tpSpeedAdjSamples(e.s, tpSpeedHopSec(cls));
+    // 与速度估计同一口径：公交只看同桶样本；当前时段没有样本时不贡献城市候车先验
+    var useAdj = adj;
+    if (tpBusLike(cls) && bucket) {
+        var localAdj = [];
+        for (var b = 0; b < e.s.length; b++) {
+            if (e.s[b][2] === bucket) localAdj.push(adj[b]);
+        }
+        if (!localAdj.length) return 0;
+        useAdj = localAdj;
+    }
+    var fit = tpSpeedFit(useAdj);
+    if (!fit) return 0;
+    var wi = tpSpeedWaitFor(useAdj, fit, bucket, spec);
+    return wi.learned ? wi.wait : 0;
+}
+/* 城市级候车先验：同城同制式已有 ≥3 条线拟合出候车时取中位数；否则 0，退回制式常数。
+ * 薄样本估运行速度时要扣掉候车，差 60 秒在 8km 样本上就是约 10% 的速度误差。 */
+var tpCityWaitCache = {};
+function tpCityWaitPrior(cityKey, cls, bucket) {
+    if (!cityKey) return 0;
+    var ck = cityKey + '|' + cls + '|' + (bucket || '');
+    if (tpCityWaitCache.hasOwnProperty(ck)) return tpCityWaitCache[ck];
+    var pre = cityKey + '|' + cls + '|';
+    var waits = [];
+    Object.keys(tpSpeedCache).forEach(function (k) {
+        if (k.indexOf(pre) !== 0) return;
+        var w = tpEntryFitWait(tpSpeedCache[k], cls, bucket);
+        if (w > 0) waits.push(w);
+    });
+    tpCityWaitCache[ck] = waits.length >= 3 ? tpMedian(waits) : 0;
+    return tpCityWaitCache[ck];
 }
 function tpLineSpeedInfo(cityKey, mode, name, bucket, type) {
     var ki = tpSpeedKeyInfo(cityKey, mode, name, type);
     if (!ki) return null;
-    return tpSpeedInfoFromEntry(tpSpeedCache[ki.key], ki.cls, bucket);
+    return tpSpeedInfoFromEntry(tpSpeedCache[ki.key], ki.cls, bucket,
+        tpCityWaitPrior(cityKey, ki.cls, bucket));
 }
 
-/* 城市级速度先验：冷启动时该城市一条线都还没学到，全体套制式先验（地铁 35、公交 12）
- * 会让快线偏慢、慢线偏快。速度表里同城同制式其它线路的样本是零请求的先验：
+/* 城市级速度先验：冷启动时该城市一条线都还没学到，全体套制式先验（地铁 50、公交 18
+ * 运行速度）会让快线偏慢、慢线偏快。速度表里同城同制式其它线路的样本是零请求的先验：
  * 逐线估速度后取中位数（至少 3 条线才可信），没有样本才退回 spec.prior。
  * 只读 tpSpeedCache，不产生任何高德请求。 */
 var tpCityPriorCache = {};
-function tpCitySpeedPrior(cityKey, cls) {
+function tpCitySpeedPrior(cityKey, cls, bucket) {
     if (!cityKey) return 0;
-    var ck = cityKey + '|' + cls;
+    /* 时段桶必须由调用方传入「圈自己的桶」：下午新建「工作日早高峰 08:00」圈时，
+     * 用挂钟时段会取到平峰/夜间更快的中位速度，未学习公交线整体被算快。 */
+    var b = bucket || tpDepartBucket();
+    var ck = cityKey + '|' + cls + '|' + b;
     if (tpCityPriorCache.hasOwnProperty(ck)) return tpCityPriorCache[ck];
-    var pre = ck + '|';
-    var bucket = tpDepartBucket();
+    var pre = cityKey + '|' + cls + '|';
     var speeds = [];
+    var wp = tpCityWaitPrior(cityKey, cls, b);
     Object.keys(tpSpeedCache).forEach(function (k) {
         if (k.indexOf(pre) !== 0) return;
-        var info = tpSpeedInfoFromEntry(tpSpeedCache[k], cls, bucket);
+        var info = tpSpeedInfoFromEntry(tpSpeedCache[k], cls, b, wp);
         if (info) speeds.push(info.speed);
     });
     tpCityPriorCache[ck] = speeds.length >= 3 ? tpMedian(speeds) : 0;
     return tpCityPriorCache[ck];
 }
 
-function tpLearnLineSpeed(cityKey, mode, name, distM, sec, bucket, type) {
+function tpLearnLineSpeed(cityKey, mode, name, distM, sec, bucket, type, hops) {
     if (!cityKey || !distM || !sec) return false;
+    // 没有区间数就无法把停站罚时从运行速度里分出来；宁可少一条样本，也不混入旧口径
+    var hp = Number(hops);
+    if (!(hp >= 1) || hp > 300) return false;
     var ki = tpSpeedKeyInfo(cityKey, mode, name, type);
     if (!ki) return false;
     var spec = TP_SPEED_SPEC[ki.cls] || TP_SPEED_SPEC.SUBWAY;
     if (distM < spec.learnMin) return false;
+    // 样本总用时连「每站罚时的一半」都不到，说明区间数取错（并行线路/缓存估算），
+    // 扣完会得到负运行时间；宁可丢这条样本。
+    if (sec <= (spec.hop || 0) * hp * 0.5) return false;
     // 只存原始样本，脏数据靠「距离门槛 + 速度范围」过滤，不预先扣候车
     var v = distM / sec * 3.6;
     if (!(v >= spec.raw[0] && v <= spec.raw[1])) return false;
@@ -1413,17 +2015,19 @@ function tpLearnLineSpeed(cityKey, mode, name, distM, sec, bucket, type) {
         e = tpSpeedCache[ki.key] = { s: [], v: TP_SPEED_VER };
     }
     var b = String(bucket || '');
-    // 去重：热缓存回放（replayNav）会把同一批样本反复灌进来；相同 (距离,秒,时段)
+    // 去重：热缓存回放（replayNav）会把同一批样本反复灌进来；相同 (距离,秒,时段,区间数)
     // 才是同一观测。过期记录已在上面清空，因此这里不会阻止新观测刷新 TTL。
     for (var i = 0; i < e.s.length; i++) {
-        if (e.s[i][0] === distM && e.s[i][1] === sec && String(e.s[i][2] || '') === b) return true;
+        if (e.s[i][0] === distM && e.s[i][1] === sec && String(e.s[i][2] || '') === b
+            && (Number(e.s[i][3]) || 0) === hp) return true;
     }
     if (e.s.length >= TP_SPEED_SAMPLES_MAX) e.s.splice(0, Math.floor(TP_SPEED_SAMPLES_MAX / 2));
-    e.s.push([distM, sec, b]);
+    e.s.push([distM, sec, b, hp]);
     e.ts = now;
     tpSpeedDirty = true;
     // 新样本可能改变同城同制式的中位先验；让下一次 buildRoutes/诊断重新计算
     tpCityPriorCache = {};
+    tpCityWaitCache = {};
     return true;
 }
 
@@ -1452,12 +2056,14 @@ function tpSpeedSig(city) {
         // 线路键本身也进哈希：只哈希键长度会让两条同长度线路互换样本时签名不变。
         h = (h ^ k.length) >>> 0;
         for (var c = 0; c < k.length; c++) h = Math.imul(h ^ k.charCodeAt(c), 16777619) >>> 0;
-        // 逐样本哈希（d,t,时段），任一增/删/改都让签名变化。
+        // 逐样本哈希（d,t,时段,区间数），任一增/删/改都让签名变化。
         var pairs = e.s.slice().sort(function (a, b) {
-            return a[0] - b[0] || a[1] - b[1] || String(a[2] || '').localeCompare(String(b[2] || ''));
+            return a[0] - b[0] || a[1] - b[1] || String(a[2] || '').localeCompare(String(b[2] || ''))
+                || (Number(a[3]) || 0) - (Number(b[3]) || 0);
         });
         for (var i = 0; i < pairs.length; i++) {
             h = (Math.imul(h ^ Math.round(pairs[i][0]), 16777619) ^ Math.round(pairs[i][1])) >>> 0;
+            h = Math.imul(h ^ (Number(pairs[i][3]) || 0), 16777619) >>> 0;
             var bs = String(pairs[i][2] || '');
             for (var j = 0; j < bs.length; j++) h = Math.imul(h ^ bs.charCodeAt(j), 16777619) >>> 0;
         }
@@ -1596,9 +2202,13 @@ function tpApplyLeaveAt(inst, pin, bucket) {
 /* tag 由调用方传入（见 tpDepartTag）：圈把时段快照在 departBucket/departPin 上，
  * 导航缓存键必须用它，否则「选中早高峰、下午建圈」会按下午的桶写缓存，上午的样本复用不上。 */
 function tpNavKey(cityKey, origin, node, tag) {
-    return String(cityKey || '') + '|' + (tag || tpDepartBucket()) + '|' +
+    /* 同名公交站可能相距两三百米（人民广场一带有多个），只按站名会在这两个站之间
+     * 复用同一份导航结果。坐标量化到 3 位小数（约 100m 网格）参与键；v2 前缀让
+     * 不含坐标的旧缓存自然失效，避免继续复用错误的同名站结果。 */
+    return 'v2|' + String(cityKey || '') + '|' + (tag || tpDepartBucket()) + '|' +
         origin[0].toFixed(3) + ',' + origin[1].toFixed(3) + '|' +
-        node.kind + '|' + node.name;
+        node.kind + '|' + Number(node.lng).toFixed(3) + ',' + Number(node.lat).toFixed(3) + '|' +
+        node.name;
 }
 /* 出发时段选择器：③（实时圈的数据源行）与 ④（批量算通勤）两处入口共用同一状态，
  * 任一处改动都同步另一处。只影响新建/刷新的圈与之后发起的批量通勤，
@@ -1717,7 +2327,8 @@ function navHitKind(e, want) {
 }
 /* mo 存本次采信方案的构成（1 全程轨道 / 2 全程公交 / 0 混合）；b = 各构成的最快门到门秒
  * （索引 0/1/2，缺失为 null），跨圈复用它；q = 写入时的圈类型，pl 为策略（LT/NS）。
- * v = 逐线速度样本 [线路名, 模式, 距离, 秒]，m = 目标站的方案内到达时刻，w = 最后一段步行。
+ * v = 逐线速度样本 [线路名, 模式, 距离, 秒, 类型, 区间数]，m = 目标站的方案内到达时刻，
+ * w = 最后一段步行。
  * m 属于「当时采信的那套方案」，跨圈命中时不回放（构成不同，下车时刻不可比）；w 与构成无关。
  * 合并写：同一站可能先被综合圈查过（b 有轨道/混合）、再被公交圈查过（只有纯公交），
  * 后一次不能把前一次已经证实的时间冲掉。 */
@@ -2044,6 +2655,11 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     // 软地平线：多算 18%，让「模型判为略超时」的站也留下估值，边界复核才有对象可比
     var horizonSec = Math.round(Math.min(targetSec * TP_HORIZON_RATIO, targetSec + 20 * 60));
     var walkMs = currentWalkSpeed() / 3.6;
+    // 本圈自己的下车后步行上限（圈上快照），不能用全局值：恢复旧圈时输入框可能已改，
+    // 用全局会把几何按新值重算、标签却写着旧值。
+    var stationRadius = (ctrl && isFinite(Number(ctrl.stationWalkMax)) && Number(ctrl.stationWalkMax) > 0)
+        ? (clampStationRadius(ctrl.stationWalkMax) || TP_STATION_RADIUS_MAX)
+        : TP_STATION_RADIUS_MAX;
 
     var nodes = {}, byName = {}, grid = {};
     var routes = {}, queryState = {};
@@ -2067,14 +2683,32 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     var departPin = (ctrl && typeof ctrl.departPin === 'string') ? ctrl.departPin : '';
     // 缓存键里的时段片段（桶@时刻）：同一时段、不同分钟各自一份样本
     var departTag = tpDepartTag(departBucket, departPin);
+    // 本圈的出发时刻（分钟）：钉住时刻优先，否则取当前时刻。首末班判断与导航请求用同一口径。
+    var departMin = (function () {
+        var hm = String(departPin || '').match(/^(\d{1,2}):(\d{2})/);
+        if (hm) return (+hm[1]) * 60 + (+hm[2]);
+        var d = new Date();
+        return d.getHours() * 60 + d.getMinutes();
+    })();
     // 步行范围内的地铁站与公交站分开检索：地铁站是骨架；公交站最多取四页——
     // 单页最多 50 条，起点错开百来米就会拿到不同线路集；实际翻不翻页由「满页 + 本页
     // 带出新线路」动态决定（实测市区 1.4km 内 70 个公交站两页即可覆盖）。
     var nearRadius = Math.max(300, Math.min(1400, Math.round(targetSec * walkMs / TP_DETOUR * 0.92)));
-    var nearQueries = want === 'SUBWAY' ? [{ type: '150500', pages: 1 }]
-        : (want === 'BUS' ? [{ type: '150700', pages: 4 }]
-            : [{ type: '150500', pages: 1 }, { type: '150700', pages: 4 }]);
+    /* 地铁查询用 keyword=「地铁站」：只召回父站，避免 50 条结果被「X号口」占满。
+     * 公交站没有这个问题，保持空关键字、最多四页。 */
+    var nearQueries = want === 'SUBWAY'
+        ? [{ type: '150500', keyword: TP_METRO_KEYWORD, pages: 1 }]
+        : (want === 'BUS'
+            ? [{ type: '150700', keyword: '', pages: 4 }]
+            : [{ type: '150500', keyword: TP_METRO_KEYWORD, pages: 1 },
+                { type: '150700', keyword: '', pages: 4 }]);
     var nearPois = [], nearOk = 0, nearLineSeen = {}, nearStationSeen = {}, nearPages = 0;
+    // 周边检索的诊断：每次请求带回多少 POI/新站、满页几次，用来判断半径与关键字召回是否有效
+    var nearStats = { fetch: 0, area: 0, busArea: 0, pois: 0, newStations: 0, fullPages: 0 };
+    // 地铁区域检索连续没有新线路的计数：达到阈值就停止补查，避免为已饱和的线网反复花配额
+    var areaDry = 0;
+    // 地铁站稀疏时放大区域检索半径；startExpansion 里按起点实际站数决定
+    var areaRadius = TP_AREA_RADIUS;
     var ucRejected = [];   // 本轮被在建/规划/线路名不匹配过滤掉的线路（诊断用）
     var estMax = 0;
 
@@ -2086,14 +2720,19 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             // 出发时段：pin 为空表示按调用时刻规划，否则导航查询都钉在该时刻
             depart: { bucket: departBucket, pin: departPin || '', tag: departTag },
             nearRadius: Math.round(nearRadius), pois: nearPois.length, nearPages: nearPages,
+            nearStats: {
+                fetch: nearStats.fetch, area: nearStats.area, busArea: nearStats.busArea,
+                pois: nearStats.pois, newStations: nearStats.newStations, fullPages: nearStats.fullPages,
+                dry: areaDry, areaRadius: Math.round(areaRadius)
+            },
             nodes: Object.keys(nodes).length, calls: calls, areaUsed: areaUsed,
             remotePicked: remotePicked, busRescuePicked: busRescuePicked,
             busArea: { used: busAreaUsed, cap: busAreaCap, lines: lineBusRescue },
             horizon: Math.round(horizonSec / 60),
             caps: { area: areaCap, metro: TP_MAX_LINE_METRO, bus: busCap, nav: navCap },
             lines: { metro: lineMetro, bus: lineBus },
-            // 本次建图实际采用的逐线速度/候车：学到的是「扣候车」口径，没学的走制式先验。
-            // 圈偏小先看这里——18/9 号线一度是 26.9/27.5，比兜底 35 还慢。
+            // 本次建图实际采用的逐线运行速度/候车/每站罚时。kmh 是不含停站与候车的
+            // 运行速度，hop 是每个站间区间的停站+加减速秒数；没学到的走制式先验。
             lineSpeeds: (function () {
                 var o = {};
                 Object.keys(routes).forEach(function (q2) {
@@ -2102,9 +2741,14 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                         var nm = String(rt2.name || q2).replace(/[(（].*$/, '');
                         o[nm] = {
                             kmh: Math.round(rt2.spd * 10) / 10,
+                            hop: Math.round(rt2.hop || 0),
+                            dwell: Math.round(rt2.dwell || 0),
                             wait: Math.round(rt2.wait || 0),
                             cls: rt2.speedClass || '',
                             n: rt2.speedN || 0,
+                            // 与圈同时段桶的样本数：为 0 说明这条线用的是其它时段的
+                            // 速度或先验（公交已不再跨桶套用，见 tpSpeedInfoFromEntry）
+                            bn: rt2.speedBucketN || 0,
                             learned: !!rt2.learned
                         };
                     });
@@ -2114,18 +2758,22 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             metroGaps: { tried: gapTried, loaded: gapLoaded, skipped: gapSkipped, ucRejected: ucRejected },
             // 城市级速度先验：0 表示样本不足、退回制式先验
             cityPrior: {
-                SUBWAY: Math.round(tpCitySpeedPrior(cityKey, 'SUBWAY') * 10) / 10,
-                BUS: Math.round(tpCitySpeedPrior(cityKey, 'BUS') * 10) / 10
+                SUBWAY: Math.round(tpCitySpeedPrior(cityKey, 'SUBWAY', departBucket) * 10) / 10,
+                BUS: Math.round(tpCitySpeedPrior(cityKey, 'BUS', departBucket) * 10) / 10,
+                EXPRESSBUS: Math.round(tpCitySpeedPrior(cityKey, 'EXPRESSBUS', departBucket) * 10) / 10
             },
             nav: {
                 calls: navCalls, hits: navHits, anchors: navAnchors, learnedLines: learnedLines,
                 speedRefresh: learnedRefresh,
                 calNames: navCalNames, calSkip: navCalSkip, midNames: navMidNames,
+                xferEdges: xferEdges,
                 pruned: navPruned, cal: navCal, refineGroups: navRefineGroups,
                 refineSkipped: navRefineSkipped, refineLineSkipped: navRefineLineSkipped,
                 hubRefined: navHubRefined, midRefined: navMidRefined, uncalRefined: navUncalRefined,
+                edgeAudited: navEdgeAudited, edgeNames: navEdgeNames,
                 farSkipped: navFarSkipped,
                 nosolHits: navNoSolHits, nosolWrites: navNoSolWrites,
+                rejectedKind: navRejectedKind,
                 // 导航步行速度观测：只做诊断，暂不参与 tpWalkSec。站内换乘步行也混在
                 // 里面，p90 明显低于配置配速说明导航给的是「理想步行」而非绕行估计。
                 walk: navWalkObs.n ? {
@@ -2181,6 +2829,12 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         estMax = Math.max(estMax, calls + Math.min(300, Math.round(heap.size() * 0.06)) + 1, calls + 1);
         onProgress(calls, estMax, text || '探测公交走廊');
     }
+    /* 本地重算（不产生 API 请求）期间也刷新文案：否则进度条长时间停在
+     * 「补查导航线路 155/235」，看起来像卡死，用户点重试时又确实没有在途请求。 */
+    function stage(text) {
+        if (!onProgress) return;
+        onProgress(calls, Math.max(estMax, calls + 1), text);
+    }
 
     function gridIdx(lng, lat) {
         return Math.floor((lng - origin[0]) * kx / TP_XFER_RADIUS) + '|' +
@@ -2224,7 +2878,9 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         var node = {
             key: nk + (list.length ? '#' + (list.length + 1) : ''),
             kind: kind, name: stationDisplayName(kind, name),
-            lng: lng, lat: lat, lines: {}, known: false, areaTried: false, best: Infinity
+            lng: lng, lat: lat, lines: {}, known: false, areaTried: false, best: Infinity,
+            // 模型遍的原始估值：best 在第二遍会被导航锚点地板改写，反推系数要留这一份
+            modelBest: Infinity
         };
         nodes[node.key] = node;
         list.push(node.key);
@@ -2244,8 +2900,21 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         if (!key) return;
         var n = nodes[key];
         if (!n || !kindAllowed(n.kind)) return;
+        /* 已经验证过的到站时刻必须当地板：模型比它快就是模型乐观，不能带着这个乐观值
+         * 继续往下游传播。复核过的站用「导航到站时刻」，只有方案内锚点的站用 navMid
+         * （确实在这个时刻经过这一站）。否则锚点只在自身圆盘生效、松弛时又按更快的模型
+         * 值重算：实测机场方案给出 55 分钟，模型仍按 46 分钟传播，海天三路被算成 54
+         * 分钟落进 60 分钟圈，圈面积反而比必须途经的机场大。
+         * 预跑（preRun）例外：它专门用来「不带锚点、不缩放」重算模型以反推偏差系数，
+         * 带上地板会让每个复核站的比值恒为 1，navBias 直接退化成 1。 */
+        var floorSec = preRun ? Infinity
+            : (navTrusted(n) ? navArriveSec(n) : (isFinite(n.navMid) ? n.navMid : Infinity));
+        if (isFinite(floorSec) && sec < floorSec) sec = floorSec;
         if (sec >= n.best) return;
         n.best = sec;
+        /* 模型遍（首遍/预跑/补线重跑）另存一份原始估值：第二遍之后 best 已被锚点
+         * 地板改写为导航到站时刻，再拿它反推 navBias/逐线因子会让比值恒为 1。 */
+        if (navPass < 2) n.modelBest = sec;
         n.via = via || '';
         n.rideSec = rideSec || 0;
         n.sure = sure !== false;
@@ -2285,25 +2954,37 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     }
 
     /* 一次站点线路表区域检索；首遍与远端补查共用，结果写回站点线路后回调。
-     * type 缺省查地铁站；公交补线传 150700 并走独立预算——公交站太多，共用地铁额度会把它挤光。
+     * type 缺省查地铁站，并用 keyword=「地铁站」只召回父站（出入口会占满 50 条名额）；
+     * 公交补线传 150700 并走独立预算——公交站太多，共用地铁额度会把它挤光。
      * radius 可选：公交补查用一个街区的大半径，一次吸收整片站点的线路名。 */
     function areaLookup(n0, label, cb, type, radius) {
         var isBus = type === '150700';
         if (isBus) busAreaUsed++; else areaUsed++;
         calls++;
+        if (isBus) nearStats.busArea++; else nearStats.area++;
         report(label);
-        var rad = radius || TP_AREA_RADIUS;
-        var ps = new AMap.PlaceSearch({ type: type || '150500', pageSize: TP_AREA_PAGE, pageIndex: 1, extensions: 'all' });
+        var rad = radius || (isBus ? TP_AREA_RADIUS : areaRadius);
+        var ps = new AMap.PlaceSearch({
+            type: type || '150500',
+            pageSize: TP_AREA_PAGE, pageIndex: 1, extensions: 'all'
+        });
         amapRequest('站点线路', {
-            run: function (c2) { ps.searchNearBy('', [n0.lng, n0.lat], rad, c2); },
+            run: function (c2) { ps.searchNearBy(isBus ? '' : TP_METRO_KEYWORD, [n0.lng, n0.lat], rad, c2); },
             isSuccess: function (s, r) { return s === 'complete' && !!(r && r.poiList && r.poiList.pois); },
             onDone: function (st, result) {
                 if (aborted()) { terminate(true); return; }
                 var pois = (st === 'success' && result.poiList && result.poiList.pois) || [];
+                var beforeNodes = Object.keys(nodes).length;
                 var fresh = pois.length ? absorbPois(pois) : 0;
+                if (!isBus && st === 'success' && pois.length) {
+                    areaDry = fresh > 0 ? 0 : areaDry + 1;
+                }
+                nearStats.pois += pois.length;
+                if (pois.length >= TP_AREA_PAGE) nearStats.fullPages++;
+                nearStats.newStations += Math.max(0, Object.keys(nodes).length - beforeNodes);
                 /* 覆盖半径按实际返回的最后一条 POI 距离算：结果按距离排序，前 N 条就覆盖到
                  * 第 N 条；没触到 pageSize 上限时最远一条之外已无站点。若直接写查询半径，
-                 * 420m 只回 8 条出入口的那次也会被当成「1200m 已查」，后续中心全被跳过。 */
+                 * 只回几条出入口的那次也会被当成「2000m 已查」，后续中心全被跳过。 */
                 if (!isBus && pois.length) {
                     var last = 0;
                     pois.forEach(function (p) {
@@ -2311,10 +2992,12 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                         if (isFinite(d) && d > last) last = d;
                     });
                     /* 触到 pageSize 上限说明结果被截断：last 只是第 50 条的距离，它之外
-                     * 还有没返回的站，覆盖半径要往回收（否则会把没查过的站算成已覆盖）。 */
+                     * 还有没返回的站，覆盖半径要往回收（否则会把没查过的站算成已覆盖）。
+                     * 未满页则说明半径内的地铁父站已全部返回，可以按查询半径记覆盖；
+                     * 留 10% 余量，避免关键词/边界站漏检时把整片区域误判成已查。 */
                     var cover = (pois.length >= TP_AREA_PAGE)
                         ? last * 0.7
-                        : last + TP_AREA_COVER_PAD;
+                        : Math.max(last + TP_AREA_COVER_PAD, rad * 0.9);
                     /* 这一片没带出任何新线路，说明线路表在这里已经饱和：放大覆盖半径，
                      * 省掉相邻中心的重复查询。前提是范围内已没有线路表未知的地铁站。 */
                     if (!fresh && !hasUnknownMetroNear([n0.lng, n0.lat], rad)) {
@@ -2353,18 +3036,19 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         var byKind = { bus: [], metro: [] };
         pois.forEach(function (p) {
             if (!p || !p.location) return;
-            var kind = String(p.type || '').indexOf('地铁') >= 0 ? 'metro' : 'bus';
+            var kind = poiKind(p);
             if (!kindAllowed(kind)) return;
             byKind[kind].push(p);
         });
-        // 地铁站 POI 的 address 会写「(在建)20号线一期东段」：先把这类线标记下来，
+        // 地铁站 POI 的 address（含子 POI）会写「(在建)20号线一期东段」：先把这类线标记下来，
         // LineSearch 即使把在建线路当普通线路返回，也会被 tpFilterLineVariants 拦掉。
         byKind.metro.forEach(function (p) {
-            var addr = String((p && p.address) || '');
+            var addr = poiAddressText(p);
             if (!/在建|规划|拟建|暂缓|未开通/.test(addr)) return;
-            var re = /(?:在建|规划|拟建|暂缓|未开通)[^;；,，、|/]*?((?:地铁|轨道交通|轨道)?\s*\d+号线|[^;；,，、|/()（）]{1,20}线)/g;
+            // 连同「一期东段/二期」一起捕获，交给 tpUcKey 区分整条线与分期段
+            var re = /(?:在建|规划|拟建|暂缓|未开通)([^;；,，、|/]+)/g;
             var m;
-            while ((m = re.exec(addr))) tpUcMark('strong', cityKey, m[1]);
+            while ((m = re.exec(addr))) tpUcMark('strong', cityKey, m[1], p.name);
         });
         ['bus', 'metro'].forEach(function (kind) {
             groupStationPois(byKind[kind], kind).forEach(function (g) {
@@ -2389,8 +3073,35 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     function lineQuery(kind, name) {
         var nm = String(name || '').replace(/\s+/g, '');
         if (!nm) return '';
-        // 地铁站 address 多写作「1号线」，查线路要加「地铁」前缀；已带前缀的照原样查
-        if (kind === 'metro') return /^(地铁|轨道交通|磁浮|磁悬浮)/.test(nm) ? nm : '地铁' + nm;
+        /* 电车/轻轨/磁浮被高德归在公交站（150700），address 里写的是轨道线路名；
+         * 这类名字即使来自公交站也要按轨道线归一（专名表 → 剥方向/分期括号 → 剥
+         * 环线内外圈），否则「松江有轨电车2号线内圈」会被原样拿去 LineSearch，查不到
+         * 还白占额度。只认制式判据（tpSpeedClassFor 非 BUS/FERRY），避免「地铁接驳专线」
+         * 这类公交名字被当成地铁加前缀。 */
+        var railLike = kind === 'metro';
+        if (!railLike) {
+            var nmCls = tpSpeedClassFor(cityKey, 'BUS', nm);
+            railLike = nmCls !== 'BUS' && nmCls !== 'FERRY';
+        }
+        if (railLike) {
+            /* 先按专名线路表归一：站点地址里的「S3(资阳)线」「轨道交通浦江线」
+             * 必须落回建圈时用的规范名，否则同一条线会以两个键重复加载。 */
+            var se = tpSpecialEntry(cityKey, nm);
+            if (se) return se.n;
+            // 去掉「(二期)」「(莘庄--富锦路)」这类方向和分期后缀，保证与线路缓存同键；
+            // 只剥结尾括号组（支持嵌套），不从第一个左括号截断（否则 S3(资阳)线 会变成 S3）
+            nm = tpStripTailParens(nm);
+            if (!nm) return '';
+            se = tpSpecialEntry(cityKey, nm);
+            if (se) return se.n;
+            // 市域机场线/机场联络线是同一制式线路，统一成站点 address 的写法
+            if (tpLineNorm(nm, cityKey) === '市域机场线') return '市域机场线';
+            if (/^(地铁|轨道交通|轨道)/.test(nm)) return nm;
+            // 环线运营名带「内圈/外圈」（松江有轨电车2号线内圈）不是查询串
+            nm = nm.replace(/(内圈|外圈)$/, '');
+            // 有轨电车/云巴/空轨等名字里也有「N号线」，但它们不是地铁，别加地铁前缀
+            return (/\d+号线/.test(nm) && !tpRailName(nm)) ? '地铁' + nm : nm;
+        }
         return nm.replace(/[（(].*$/, '');
     }
 
@@ -2399,6 +3110,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
      * 只拦新请求等于继续沿用错误线网。opts.gap 仅由编号缺口补查传入。 */
     function loadLineVariants(q, cb, opts) {
         var gap = !!(opts && opts.gap);
+        // 专名线路的查询串可能与规范名不同（资阳线、机场线、S1、S4号线…）
+        var alias = tpQueryAlias(cityKey, q);
         var ck = cityKey + '|' + q;
         function noteRejected(f) {
             (f.rejected || []).forEach(function (nm) {
@@ -2414,19 +3127,23 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             } else {
                 var f0 = tpFilterLineVariants(cityKey, q, hit, gap, false);
                 noteRejected(f0);
-                cb(f0.list.length ? f0.list : null);
+                cb(f0.list.length ? f0.list : null, 'filtered');
                 return;
             }
         }
-        if (!AMap.LineSearch || !searchCity) { cb(null); return; }
+        if (!AMap.LineSearch || !searchCity) { cb(null, 'error'); return; }
         amapRequest('线路查询', {
             run: function (c2) {
-                var ls = new AMap.LineSearch({ city: searchCity, extensions: 'all', pageSize: 20, pageIndex: 1 });
-                ls.search(q, c2);
+                var ls = new AMap.LineSearch({
+                    city: searchCity, extensions: 'all',
+                    // 别名查询（机场线/S1）会带回几十条同词公交，放宽到 50 条保证目标线在首页
+                    pageSize: (alias && alias !== q) ? TP_AREA_PAGE : 20, pageIndex: 1
+                });
+                ls.search(alias || q, c2);
             },
             isSuccess: function (s, r) { return s === 'complete' && !!(r && r.lineInfo && r.lineInfo.length); },
             onDone: function (st, result) {
-                if (st !== 'success') { cb(null); return; }
+                if (st !== 'success') { cb(null, 'error'); return; }
                 var out = [];
                 (result.lineInfo || []).forEach(function (it) {
                     var stops = normalizeLineStops(it.via_stops);
@@ -2444,11 +3161,20 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                     if (it.etime || it.end_time) v.etime = it.etime || it.end_time;
                     out.push(v);
                 });
-                if (!out.length) { cb(null); return; }
+                // 请求完成但完全没有线路：给编号缺口做负面缓存，避免每次建圈重花请求
+                if (!out.length) { cb(null, 'empty'); return; }
                 var f = tpFilterLineVariants(cityKey, q, out, gap, true);
                 noteRejected(f);
+                /* 别名查询会带回同名片段的一堆公交线（机场四线/七线/八线…），只保留
+                 * 规范名对应的轨道线；市域机场线后通段这类 status 非运营的变体已先被过滤。
+                 * 用宽松归一并只要求相等（不是包含）：S3(资阳)线 与 S3资阳线 要认成同一条，
+                 * 而「机场四线」这种要挡掉。 */
+                if (alias && alias !== q) {
+                    var wantLoose = tpNameLoose(q);
+                    f.list = f.list.filter(function (v) { return tpNameLoose(v.n) === wantLoose; });
+                }
                 // 全被拒时不写空缓存：弱证据可能误判「只是缺时刻数据」的真实线路
-                if (!f.list.length) { cb(null); return; }
+                if (!f.list.length) { cb(null, 'filtered'); return; }
                 tpLineCache.set(ck, f.list);
                 cb(f.list);
             }
@@ -2456,14 +3182,11 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     }
 
     /* 查一条已加载线路的逐线速度与候车。LineSearch 没有 transit_mode，只能靠名字
-     * 判方式；为兼容学习侧可能判成另一种 mode 的历史样本，两个 mode 键都试。
-     * 速度制式由线路名决定（磁浮/轻轨/普通地铁），因此跨 mode 查询不会把公交与地铁混用。 */
+     * 判方式；速度表键只含「城市|速度制式|线路」，mode 只影响制式判定。不要跨 mode
+     * 回退：公交段一旦被导航误标成 SUBWAY，就会借用地铁运行速度（25~120km/h）把公交圈画大。 */
     function routeSpeedInfo(mode, lineName, queryName, lineType) {
-        var alt = mode === 'SUBWAY' ? 'BUS' : 'SUBWAY';
         return tpLineSpeedInfo(cityKey, mode, lineName, departBucket, lineType)
-            || tpLineSpeedInfo(cityKey, mode, queryName, departBucket, lineType)
-            || tpLineSpeedInfo(cityKey, alt, lineName, departBucket, lineType)
-            || tpLineSpeedInfo(cityKey, alt, queryName, departBucket, lineType);
+            || tpLineSpeedInfo(cityKey, mode, queryName, departBucket, lineType);
     }
 
     /* 把 LineSearch 结果转成可松弛的有向线路：站序 + 区间累计用时。
@@ -2474,31 +3197,38 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             // 与 navLearn 用同一套判据：名字或 type 里出现任一轨道关键词都算地铁。
             // 高德 LineSearch 的 type 在不同城市写法不一，只看「地铁」会漏掉轨道交通、
             // 轻轨、单轨与磁浮；这些线路在速度层再细分成 SUBWAY/MAGLEV/LIGHTRAIL。
-            var m = tpRailName(v.n, v.t) ? 'SUBWAY' : 'BUS';
+            /* 港岛线/文湖线这类没有「地铁/轨道」字样的线路只靠名字判不出轨道，
+             * 但它们在专名线路表里，按表归类（只认变体自己的名字，避免把
+             * 「空港线」查询带回的机场巴士一起算成轨道）。 */
+            var m = (tpRailName(v.n, v.t) || tpSpecialEntry(cityKey, v.n)) ? 'SUBWAY' : 'BUS';
             if (!modeAllowed(m)) return;
-            // 速度优先取导航反算的逐线值（18 号线 37、11 号线 43、慢速公交 6 以下都能覆盖），
+            // 速度优先取导航反算的逐线运行速度（18 号线、11 号线、慢速公交都能覆盖），
             // 学不到才退回该制式先验；同一线路不同变体（上下行）共用同一条记录。
             var info = routeSpeedInfo(m, v.n, q, v.t);
-            var cls = info ? info.cls : tpSpeedClass(m, v.n, v.t);
+            var cls = info ? info.cls : tpSpeedClassFor(cityKey, m, v.n, v.t);
             var spec = TP_SPEED_SPEC[cls] || TP_SPEED_SPEC[m] || TP_SPEED_SPEC.SUBWAY;
             var learned = !!info;
             // 没学到逐线速度时，先用同城同制式的逐线中位速度（零请求），
-            // 仍没有足够样本才退回制式先验
-            var spd = info ? info.speed : (tpCitySpeedPrior(cityKey, cls) || spec.prior);
+            // 仍没有足够样本才退回制式先验（磁浮再按线路名区分长沙/北京）
+            var spd = info ? info.speed : (tpCitySpeedPrior(cityKey, cls, departBucket) || tpSpeedPriorFor(cityKey, cls, v.n));
             var wait = info ? info.wait : spec.wait;
+            // 每过一个站间区间加一次停站/加减速罚时：运行速度相同、站距越小旅速越低。
+            // 终点站停站不计入乘客乘车时间，relaxRoutes 里每趟车再减一次 dwell。
+            var hopSec = info ? info.hop : spec.hop;
+            var dwellSec = tpSpeedDwellSec(cls);
             var vms = spd * 1000 / 3600;
-            var keys = [], pos = [], cum = [], t = 0, prev = null, prevIdx = -1;
+            var keys = [], pos = [], cum = [], t = 0, prev = null, prevNp = null;
             for (var i = 0; i < stops.length; i++) {
                 var st = stops[i];
                 var p = [st[1], st[2]];
-                var idx = (path && path.length >= 2) ? nearestOnPath(path, p) : -1;
+                var np = (path && path.length >= 2) ? nearestOnPath(path, p) : null;
                 if (prev) {
-                    var segM = (idx > prevIdx) ? routeRunMeters(path, prevIdx, idx, tpDist(prev, p))
+                    var segM = (np && prevNp) ? routeRunMeters(path, prevNp, np, tpDist(prev, p))
                         : tpDist(prev, p);
-                    t += segM / vms;
+                    t += segM / vms + hopSec;
                 }
                 prev = p;
-                prevIdx = idx;
+                prevNp = np;
                 var nd = registerNode(m === 'SUBWAY' ? 'metro' : 'bus', st[0], p[0], p[1]);
                 if (nd) addLineTo(nd, q);
                 keys.push(nd ? nd.key : null);
@@ -2507,8 +3237,10 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             }
             list.push({
                 id: q + '#' + list.length, name: v.n, type: v.t, mode: m, learned: learned, spd: spd,
-                wait: wait, waitLearned: !!(info && info.waitLearned),
-                speedClass: cls, speedN: info ? info.n : 0,
+                hop: hopSec, dwell: dwellSec, wait: wait, waitLearned: !!(info && info.waitLearned),
+                speedClass: cls, speedN: info ? info.n : 0, speedBucketN: info ? (info.bucketN || 0) : 0,
+                // 首末班：夜间圈不能把已停运的线路算成可达（LineSearch 已返回，零额外请求）
+                stime: v.stime || '', etime: v.etime || '',
                 keys: keys, pos: pos, cum: cum, path: path
             });
         }
@@ -2534,6 +3266,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 if (info) {
                     if (Math.abs(info.speed - (rt.spd || info.speed)) > 0.05) changed = true;
                     if (Math.abs(info.wait - (rt.wait || info.wait)) > 0.5) changed = true;
+                    if (Math.abs(info.hop - (rt.hop || 0)) > 0.5) changed = true;
                     if (!!info.waitLearned !== !!rt.waitLearned) changed = true;
                 }
             });
@@ -2552,12 +3285,38 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         return node.sure === false ? maxNavScale : biasFor(node.kind);
     }
 
+    /* 首末班：etime/stime 是高德 LineSearch 返回的线路运营时刻（HH:mm 或 HHmm）。
+     * 出发时刻已过末班（或早于首班、模型又没计入等待）时整条线跳过，
+     * 否则夜间圈会把已停运线路画成可达。跨零点运营（first > last）按两段判断。 */
+    function tpClockMin(s) {
+        var t = String(s || '').trim();
+        var m = /^(\d{1,2}):(\d{2})/.exec(t) || /^(\d{3,4})$/.exec(t);
+        if (!m) return NaN;
+        if (m[0].indexOf(':') >= 0) return (+m[1]) * 60 + (+m[2]);
+        var v = +m[1];
+        return Math.floor(v / 100) * 60 + (v % 100);
+    }
+    function tpServiceOpen(rt) {
+        var first = tpClockMin(rt.stime), last = tpClockMin(rt.etime);
+        if (!isFinite(first) && !isFinite(last)) return true;   // 无时刻数据，不限制
+        // wait 是秒，departMin 是分钟：统一成分钟后比较
+        var waitMin = (Number(rt.wait) || 0) / 60;
+        if (isFinite(first) && isFinite(last) && first > last) {
+            // 跨零点运营：23:00–00:30 这类，出发落在两段任一段内即可
+            return departMin >= first - waitMin || departMin <= last + waitMin;
+        }
+        if (isFinite(first) && departMin + waitMin < first) return false;
+        if (isFinite(last) && departMin + waitMin > last) return false;
+        return true;
+    }
+
     function relaxRoutes(node, q, sec) {
         var list = routes[q] || [];
         // 接驳/候车按 accessScale；乘车时间优先用逐线修正因子
         var baseScale = accessScale(node);
         for (var r = 0; r < list.length; r++) {
             var rt = list[r];
+            if (!tpServiceOpen(rt)) continue;
             /* 乘车系数：有逐线因子就用它；没有时——该线速度已经由导航反算过（learned）
              * 就不再乘接驳系数，速度本身是校准过的，再乘 p60 等于把真实值又拉慢 50%
              * （实测 18 号线 26.9km/h × 1.5 ≈ 14km/h，60 分钟圈因此硬生生少 6 站）；
@@ -2574,7 +3333,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 var t0 = sec + rt.wait * waitScale + board;
                 if (t0 >= horizonSec) continue;
                 for (var j = i + 1; j < rt.keys.length; j++) {
-                    var ride = rt.cum[j] - rt.cum[i];
+                    // 逐站罚时含终点站停站，但下车那一刻不计这站；每趟车减一次 dwell
+                    var ride = Math.max(0, rt.cum[j] - rt.cum[i] - (rt.dwell || 0));
                     var arr = t0 + ride * rideScale;
                     if (arr > horizonSec) break;
                     touch(rt.keys[j], arr, q, (node.rideSec || 0) + ride,
@@ -2592,51 +3352,67 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             if (list[i].node.key === node.key) continue;
             if (!kindAllowed(list[i].node.kind)) continue;
             var cost = sec + (tpWalkSec(list[i].dist, walkMs) + TP_PLATFORM) * scale;
-            if (cost < horizonSec) touch(list[i].node.key, cost, node.via, node.rideSec, node.sure, node.lineCount);
+            if (cost < horizonSec) { xferEdges++; touch(list[i].node.key, cost, node.via, node.rideSec, node.sure, node.lineCount); }
         }
     }
 
     function expand(node, sec) {
         // 圈类型不允许的站点不会有估值；这里判一次就够，不必每查一条线路重复判
-        if (!kindAllowed(node.kind)) { relaxWalk(node, sec); step(); return; }
+        if (!kindAllowed(node.kind)) { relaxWalk(node, sec); return true; }
         var names = Object.keys(node.lines);
         var i = 0;
+        /* 逐条线路推进必须是循环，不能 next() 递归：原先 step → expand → next → step
+         * 每展开一个站就叠一层，上海 60 分钟圈动辄上千站、大站又挂几十条公交线，
+         * 深栈会 RangeError（或在 SDK 回调里被吞掉），表现就是停在「重算模型」且没有在途请求。
+         * loadLineVariants 命中缓存时回调是同步的：只记 syncDone 交回本层循环；
+         * 真正异步的回调才从新栈调用 step() 继续。 */
         function next() {
-            if (aborted()) { terminate(true); return; }
-            if (i >= names.length) { relaxWalk(node, sec); step(); return; }
-            var nm = names[i++];
-            var q = lineQuery(node.kind, nm);
-            if (!q) { next(); return; }
-            if (queryState[q] === 'failed') { next(); return; }
-            if (queryState[q] === 'done') { relaxRoutes(node, q, sec); next(); return; }
-            // 缓存命中的线路零请求，不该占线路检索额度：否则热缓存下明明有数据也用不上
-            var cachedLine = !!tpLineCache.get(cityKey + '|' + q);
-            if (!cachedLine) {
-                if (node.kind === 'metro') {
-                    if (lineMetro >= TP_MAX_LINE_METRO) { next(); return; }
-                    lineMetro++;
-                } else {
-                    if (lineBus >= busCap) {
-                        // 公交补线新发现的线路走独立名额：冷启动时 busCap 常已被首轮线路用光，
-                        // 没有这条豁免，补查到的 108 路这类换乘线永远加载不了
-                        if (!busPhaseDone || lineBusRescue >= TP_MAX_BUS_AREA) { next(); return; }
-                        lineBusRescue++;
+            for (;;) {
+                if (aborted()) { terminate(true); return false; }
+                if (i >= names.length) { relaxWalk(node, sec); return true; }
+                var nm = names[i++];
+                var q = lineQuery(node.kind, nm);
+                if (!q) continue;
+                if (queryState[q] === 'failed') continue;
+                if (queryState[q] === 'done') { relaxRoutes(node, q, sec); continue; }
+                // 缓存命中的线路零请求，不该占线路检索额度：否则热缓存下明明有数据也用不上
+                var cachedLine = !!tpLineCache.get(cityKey + '|' + q);
+                if (!cachedLine) {
+                    if (node.kind === 'metro') {
+                        if (lineMetro >= TP_MAX_LINE_METRO) continue;
+                        lineMetro++;
+                    } else {
+                        if (lineBus >= busCap) {
+                            // 公交补线新发现的线路走独立名额：冷启动时 busCap 常已被首轮线路用光，
+                            // 没有这条豁免，补查到的 108 路这类换乘线永远加载不了
+                            if (!busPhaseDone || lineBusRescue >= TP_MAX_BUS_AREA) continue;
+                            lineBusRescue++;
+                        }
+                        lineBus++;
                     }
-                    lineBus++;
+                    calls++;
+                    report('检索线路');
                 }
-                calls++;
-                report('检索线路');
+                var syncCb = true, syncDone = false;
+                loadLineVariants(q, function (variants) {
+                    if (aborted()) { terminate(true); return; }
+                    if (!variants) {
+                        queryState[q] = 'failed';
+                    } else {
+                        queryState[q] = 'done';
+                        buildRoutes(q, variants);
+                        relaxRoutes(node, q, sec);
+                    }
+                    if (syncCb) { syncDone = true; return; }
+                    if (next() === true) step();
+                });
+                syncCb = false;
+                if (aborted()) return false;
+                if (syncDone) continue;
+                return false;
             }
-            loadLineVariants(q, function (variants) {
-                if (aborted()) { terminate(true); return; }
-                if (!variants) { queryState[q] = 'failed'; next(); return; }
-                queryState[q] = 'done';
-                buildRoutes(q, variants);
-                relaxRoutes(node, q, sec);
-                next();
-            });
         }
-        next();
+        return next();
     }
 
     function step() {
@@ -2651,16 +3427,20 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             if (!node.known) {
                 // 只有地铁站值得再查一次线路表（换乘骨架）；公交站只扩已由 POI 给出的线路，
                 // 否则每坐一条公交线就会带出几十个待查站，配额瞬间打满。
-                if (node.kind !== 'metro' || areaUsed >= firstAreaCap || areaCovered(node)) {
+                // 地铁圈连续多次区域检索都没带出新线路，说明线网已饱和，不再花配额确认。
+                if (node.kind !== 'metro' || areaUsed >= firstAreaCap || areaCovered(node) ||
+                    (want === 'SUBWAY' && areaDry >= TP_AREA_DRY_STOP)) {
                     node.known = true;
-                    expand(node, item.sec);
-                    return;
+                    if (expand(node, item.sec) === false) return;
+                    continue;
                 }
-                areaLookup(node, '检索站点线路', function () { expand(node, item.sec); });
+                areaLookup(node, '检索站点线路', function () {
+                    if (aborted()) { terminate(true); return; }
+                    if (expand(node, item.sec) === true) step();
+                });
                 return;
             }
-            expand(node, item.sec);
-            return;
+            if (expand(node, item.sec) === false) return;
         }
     }
 
@@ -2673,15 +3453,24 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     var navCalls = 0, navHits = 0, navAnchors = 0, navCap = 0, learnedLines = 0, navBias = 1;
     // 负缓存：命中「该构成无方案」省下的站数 / 本轮新增确认的条数，写进 __tpDebug 核对
     var navNoSolHits = 0, navNoSolWrites = 0;
+    // 被方案构成过滤拒绝的套数（打车/城际铁路/纯步行），写进 __tpDebug 核对
+    var navRejectedKind = 0;
     var navBiasSamples = 0;
     // 地铁/公交的接驳误差量级不同，样本足够时分开取分位；否则退回全局值
     var navBiasByKind = { metro: 1, bus: 1 }, navBiasStats = null;
     var maxNavScale = Math.max(TP_NAV_BIAS_MAX, TP_LINE_BIAS_MAX);
     function biasFor(kind) { return navBiasByKind[kind] || navBias || 1; }
+    /* 与第二遍松弛一致：该站路径全部由已校准线路组成时，乘车时间不再乘偏差系数；
+     * 含未校准线路才保守放大。近失分组的估值必须用同一口径，否则已校准线路上的站
+     * 会被高估后提前剪掉，复核名额分不到真正的边界站。 */
+    function rideScaleFor(n) {
+        return lineScales[n.via] || (n.sure !== false ? 1 : biasFor(n.kind));
+    }
     var navRefined = false;
     // 候选剪枝 / 校准样本 / 近失分组 / 远端跳过的统计，写进 __tpDebug 便于核对预算
     var navPruned = 0, navCal = 0, navRefineGroups = 0, navRefineSkipped = 0, navFarSkipped = 0;
     var navRefineLineSkipped = 0, navHubRefined = 0, navMidRefined = 0, navUncalRefined = 0;
+    var navEdgeAudited = 0, navEdgeNames = [];
     var navMidAnchors = 0, navMidRaised = 0, navCalNames = [], navCalSkip = [], navMidNames = [];
     // 速度回填：导航学到的逐线速度在本轮重建线路后，需要一次不带锚点/缩放的预跑，
     // 否则旧 navBias/lineScales（按旧速度反推）会和新速度叠加成双重修正
@@ -2690,6 +3479,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     // 补一次 LineSearch 写回沿线站点，第二遍松弛就能沿它传播（导航学到的速度也已缓存）。
     var navLineSeen = {}, navLineLoads = 0, navLinesDone = false, navExtraLoaded = [];
     var navExtraKeys = {}, navExtraChecked = false, navExtraCheckNames = [];
+    // 站间步行换乘成功松弛的次数（诊断用：TP_XFER_RADIUS 放大后核对是否误连）
+    var xferEdges = 0;
     // 第二遍松弛统一把各项耗时乘这个系数。不能在 finish() 里对最终 time 再乘一次：
     // 那时 best 已被导航锚点重新计算过，再乘会使「已锚定 + 又被系数收紧」双重修正，
     // 临界站（例如 18 号线御桥）会被无端推出圈。
@@ -2711,14 +3502,24 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         return String(bl.name || bl.line_name || (bl.busline && bl.busline.name) || '');
     }
     /* 乘车段交通方式唯一判据：高德官方枚举优先（BUS/SUBWAY/METRO_RAIL/WALK/RAILWAY/TAXI），
-     * 线路名/类型 regex 只兜底。METRO_RAIL 同样是城市轨道；RAILWAY 是火车，不能混入
-     * 地铁圈速度；WALK/TAXI 也不参与逐线学习。 */
+     * 线路名/类型 regex 只兜底。METRO_RAIL 同样是城市轨道；RAILWAY 通常是火车，不能混入
+     * 地铁圈速度；WALK/TAXI 也不参与逐线学习。
+     * 例外：市域铁路（市域机场线/未来的市域嘉闵线）与浦江线这类 APM 常被高德标成
+     * RAILWAY/BUS；整段线路名都是轨道判据时按 SUBWAY 处理，否则地铁圈会把整段方案丢掉。
+     * 京沪高铁等国家铁路名称不含这些判据，仍保留 RAILWAY。 */
     function navSegModeKey(sg) {
         var tm = String((sg && sg.transit_mode) || '').toUpperCase();
+        var lines = navSegLines(sg || {});
+        if ((tm === 'BUS' || tm === 'RAILWAY') && lines.length) {
+            var rail = true;
+            for (var i = 0; i < lines.length; i++) {
+                if (!tpRailName(navLineName(lines[i]), lines[i].type)) { rail = false; break; }
+            }
+            if (rail) return 'SUBWAY';
+        }
         if (tm === 'SUBWAY' || tm === 'METRO_RAIL' || tm === 'RAIL') return 'SUBWAY';
         if (tm === 'BUS') return 'BUS';
         if (tm === 'WALK' || tm === 'RAILWAY' || tm === 'TAXI') return tm;
-        var lines = navSegLines(sg || {});
         if (!lines.length) return '';
         var bl = lines[0];
         return tpRailName(navLineName(bl), bl.type) ? 'SUBWAY' : 'BUS';
@@ -2737,6 +3538,24 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         if (metro && !bus) return 1;
         if (bus && !metro) return 2;
         return 0;
+    }
+
+    /* 方案是否可用于本圈构成：综合圈也不能采信「地铁+打车」「地铁+城际铁路」
+     * 或纯步行——打车/国家铁路的时间与公交地铁不可比，混进锚点会把圈画大，
+     * 还会污染接驳偏差与逐线因子。navSegModeKey 已把市域/城市轨道归成 SUBWAY，
+     * 仍标 RAILWAY 的是国家铁路。 */
+    function navPlanUsable(plan, wantMode) {
+        var metro = false, bus = false, other = false;
+        (plan.segments || []).forEach(function (sg) {
+            var key = navSegModeKey(sg);
+            if (key === 'SUBWAY') metro = true;
+            else if (key === 'BUS') bus = true;
+            else if (key === 'TAXI' || key === 'RAILWAY') other = true;
+        });
+        if (other) return false;
+        if (wantMode === 'SUBWAY') return metro && !bus;
+        if (wantMode === 'BUS') return bus && !metro;
+        return metro || bus;
     }
 
     /* 乘车段的交通工具类型；拿不到线路名时返回空串（无法判断，不登记锚点） */
@@ -2795,9 +3614,12 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         return targetMid;
     }
 
-    /* 从导航方案反算逐线有效速度：乘车段给的是真实运营时间，比自己套均速可靠。
+    /* 从导航方案反算逐线运行速度：乘车段给的是真实运营时间，比自己套均速可靠。
      * 2.0 把 distance/time 放在 segment 上、线路项只有名字与类型；只有单线路段才
      * 能把整段距离/用时归属给那一条线，并行线路段宁可不学。
+     * 同时取 TransitDetails.via_num（途经站数，不含上下车站）→ 区间数 = via_num+1；
+     * 回归时扣掉每站罚时，留下的斜率才是运行速度。via_num 是高德已返回的字段，
+     * 不额外花请求；取不到就跳过这条样本，避免把含停站均速当成运行速度。
      * 模式判定与建图共用 navSegModeKey / tpRailName，并把当前出发时段桶一起存入样本，
      * 供候车按时段估计；火车/步行/出租车不参与逐线学习。 */
     function navLearn(plan, sink) {
@@ -2806,6 +3628,11 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             if (!lines.length) return;
             var segDist = Number(sg.distance) || 0;
             var segSec = Number(sg.transit_time || sg.time) || 0;
+            var tr = sg.transit || sg.bus || {};
+            var viaN = Number(tr.via_num);
+            var segHops = 0;
+            if (isFinite(viaN) && viaN >= 0) segHops = viaN + 1;
+            else if (tr.via_stops && tr.via_stops.length) segHops = tr.via_stops.length + 1;
             var modeKey = navSegModeKey(sg);
             if (modeKey !== 'SUBWAY' && modeKey !== 'BUS') return;
             lines.forEach(function (bl) {
@@ -2814,10 +3641,17 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 var dist = Number(bl.distance) || (lines.length === 1 ? segDist : 0);
                 var sec = Number(bl.time) || Number(bl.duration) || (lines.length === 1 ? segSec : 0);
                 if (!nm || !dist || !sec) return;
-                if (tpLearnLineSpeed(cityKey, mode, nm, dist, sec, departBucket, bl.type)) {
+                // 单线路段：via_num 明确属于这条线。并行线路段没有逐线站数，跳过学习。
+                var hops = segHops;
+                if (lines.length > 1) {
+                    var bn = Number(bl.via_num);
+                    hops = (isFinite(bn) && bn >= 0) ? bn + 1 : 0;
+                }
+                if (!hops) return;
+                if (tpLearnLineSpeed(cityKey, mode, nm, dist, sec, departBucket, bl.type, hops)) {
                     learnedLines++;
                     // 命中缓存的条目也要能回放这批样本，否则热缓存场景每次建圈都重学
-                    if (sink && sink.length < 12) sink.push([nm, mode, dist, sec, bl.type || '']);
+                    if (sink && sink.length < 12) sink.push([nm, mode, dist, sec, bl.type || '', hops]);
                 }
             });
         });
@@ -2973,21 +3807,29 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 // b 按构成记下每类的最快时间：命中缓存的另一个圈类型（如地铁圈↔综合圈）
                 // 只需要这份数据，不必为同一站再花一次请求。
                 var bestSec = Infinity, bestKind = 0, bestPlan = null;
-                var samples = [], b = [null, null, null];
+                var samples = [], b = [null, null, null], rejected = 0;
                 r.plans.forEach(function (p) {
                     var sec = Number(p.time);
                     if (!isFinite(sec) || sec <= 0) return;
                     var kind = navPlanKind(p);
-                    // 注意 b[kind] 初值是 null，不能只用 isFinite 判断（isFinite(null) 为真）
-                    if (kind >= 0 && kind <= 2 && (!(b[kind] > 0) || sec < b[kind])) b[kind] = sec;
-                    var ok = want === 'SUBWAY' ? kind === 1 : (want === 'BUS' ? kind === 2 : true);
-                    if (ok && sec < bestSec) { bestSec = sec; bestKind = kind; bestPlan = p; }
+                    var usable = navPlanUsable(p, want);
+                    /* b 按构成存每类最快，供跨圈复用；只有「纯轨道/纯公交/有效混乘」
+                     * 才配写进桶里——打车、城际铁路、纯步行的 b[0] 一旦被综合圈回放，
+                     * 等于又把这些构成当成可用时间，收紧方案过滤就白做了。 */
+                    var bOk = kind === 1 || kind === 2 ||
+                        (kind === 0 && navPlanUsable(p, 'SUBWAY,BUS'));
+                    if (bOk && (!(b[kind] > 0) || sec < b[kind])) b[kind] = sec;
+                    if (!usable) rejected++;
+                    if (usable && sec < bestSec) { bestSec = sec; bestKind = kind; bestPlan = p; }
                     navLearn(p, samples);
                     navNoteLines(p);
                 });
                 if (bestSec === Infinity) {
-                    // 有响应但没有符合本圈构成的方案：记一条负缓存，有效期半天
-                    cb(null, 0, samples, Infinity, 0, { b: b, q: want, p: policyTag, noSol: true });
+                    navRejectedKind += rejected;
+                    /* 有响应但没有符合本圈构成的方案：不能写 12h 负缓存——换乘构成随
+                     * 时段变化（纯地铁圈某次只回混乘，另一时段可能就有全程轨道），写死
+                     * 会让这个站半天内彻底不复核。只有接口确认无方案（empty）才记 nq。 */
+                    cb(null, 0, samples, Infinity, 0, { b: b, q: want, p: policyTag, noSol: false });
                     return;
                 }
                 var mid = navPlanStops(bestPlan, node.key);
@@ -3132,6 +3974,23 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         return { main: cal.concat(boundaryCal, picked), far: far };
     }
 
+    /* 旧导航缓存样本没有区间数（v5 之前的 v 数组只有 5 项）：按该线平均站间距估算，
+     * 让热缓存样本也能参与新口径回归。站序缓存缺失时返回 0，宁可不学。 */
+    function estNavHops(nm, mode, distM) {
+        var q = lineQuery(mode === 'SUBWAY' ? 'metro' : 'bus', nm);
+        var hit = q ? tpLineCache.get(cityKey + '|' + q) : null;
+        if (!hit || !hit.length) return 0;
+        var stops = (hit[0] && hit[0].s) || [];
+        if (stops.length < 2) return 0;
+        var total = 0;
+        for (var i = 1; i < stops.length; i++) {
+            total += tpDist([stops[i - 1][1], stops[i - 1][2]], [stops[i][1], stops[i][2]]);
+        }
+        var avg = total / (stops.length - 1);
+        if (!(avg > 150)) return 0;
+        return Math.max(1, Math.round(distM / avg));
+    }
+
     /* 缓存命中不是「只剩一个时间」：当初花请求换来的逐线速度样本和方案内锚点一起回放，
      * 否则热缓存场景每建一次圈都要重新花校准样本去学同样的东西。
      * w（最后一段步行）与方案构成无关——都是下车后走到目标，跨圈照常回放：nearMiss
@@ -3140,7 +3999,9 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     function replayNav(e, node) {
         if (!e) return;
         (e.v || []).forEach(function (x) {
-            if (tpLearnLineSpeed(cityKey, x[1], x[0], x[2], x[3], departBucket, x[4])) learnedLines++;
+            var hops = Number(x[5]);
+            if (!(hops >= 1)) hops = estNavHops(x[0], x[1], x[2]);
+            if (tpLearnLineSpeed(cityKey, x[1], x[0], x[2], x[3], departBucket, x[4], hops)) learnedLines++;
         });
         if (isFinite(e.w) && e.w > 0) node.navTail = e.w;
         if (e.q === want && isFinite(e.m) && (!isFinite(node.navMid) || e.m < node.navMid)) node.navMid = e.m;
@@ -3168,7 +4029,9 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     function applyNavCache() {
         Object.keys(nodes).forEach(function (k) {
             var n = nodes[k];
-            if (!kindAllowed(n.kind) || n.navSec || !isFinite(n.best) || n.best > horizonSec) return;
+            /* 模型估值超目标的站也要回放缓存：导航已证明可达时（模型偏悲观，或该线
+             * 模型压根没接上），跳过它就等于让缓存锚点失效、圈被画小。回放零请求。 */
+            if (!kindAllowed(n.kind) || n.navSec || !isFinite(n.best)) return;
             takeNavHit(tpNavGet(tpNavKey(cityKey, origin, n, departTag)), n);
         });
     }
@@ -3270,12 +4133,13 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     }
 
     /* 导航时间能否覆盖该站到达时刻：地铁圈只认全程轨道的方案（混入公交会偏快），
-     * 公交圈只认纯公交方案；综合圈任何方案都算数——它本来就是「最快怎么走」 */
+     * 公交圈只认纯公交方案；综合圈要求方案至少含一段公交/地铁——navSearch 已经用
+     * navPlanUsable 拒掉打车/城际铁路/纯步行，能写进 navSec 的都是合格构成。 */
     function navTrusted(n) {
         if (!isFinite(n.navSec)) return false;
         if (want === 'SUBWAY') return n.navKind === 1;
         if (want === 'BUS') return n.navKind === 2;
-        return true;
+        return n.navKind === 0 || n.navKind === 1 || n.navKind === 2;
     }
 
     /* 「到站时刻」= 下车那一刻，不含高德方案末尾那段「下车后步行」。目标本身就是车站时，
@@ -3306,7 +4170,9 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         return Math.max(TP_NAV_BIAS_MIN, Math.min(TP_NAV_BIAS_MAX, v));
     }
 
-    /* 从「导航 / 模型」比值反推整体偏差：未能逐个复核的站也要按同一系数收紧。
+    /* 从「导航接驳 / 模型接驳」比值反推整体偏差：未能逐个复核的站也要按同一系数收紧。
+     * 不能用总时间比值——系数只作用在接驳/候车上，乘车段会把它稀释：乘车 30 分钟、
+     * 接驳 20 分钟时，接驳实际慢 50% 只让总比值升到 1.2，乘回接驳仍少 6 分钟。
      * 取 60% 分位而不是最大值，避免个别导航绕路样本把整个圈压得过小；样本不足时
      * 用固定安全余量，导航全失败也不能放任模型原样高估。
      * 地铁/公交的接驳误差量级不同（公交候车与步行更不确定），样本足够时分开取分位；
@@ -3315,11 +4181,18 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         var all = [], byKind = { metro: [], bus: [] };
         Object.keys(nodes).forEach(function (k) {
             var n = nodes[k];
-            if (!navTrusted(n) || !isFinite(n.best) || !isFinite(n.navSec)) return;
-            if (n.best < 300 || n.navSec < 60) return;   // 极近站比值噪声大，不参与
-            // 分母是模型到站台的时间，分子也必须用下车时刻，否则最后那段出站步行会
-            // 被当成「接驳/候车偏差」，未复核站的系数随之虚高
-            var r = navArriveSec(n) / n.best;
+            if (!navTrusted(n) || !isFinite(n.navSec)) return;
+            /* 用模型遍留下的原始估值，不能用 n.best：第二遍之后它已被锚点地板改写为
+             * 导航到站时刻，比值恒为 1，navBias 会退化成 1（本函数在补查后还会再调用）。 */
+            var model = n.modelBest;
+            if (!isFinite(model) || model < 300 || n.navSec < 60) return;   // 极近站比值噪声大，不参与
+            var ride = Math.max(0, n.rideSec || 0);
+            var access = Math.max(0, model - ride);
+            // 接驳占比太小（几乎全程在车上）时，比值主要由乘车误差决定，不能当接驳系数
+            if (access < 180) return;
+            // 分母是模型接驳，分子也必须只取接驳：导航到站时刻扣掉模型乘车
+            var r = (navArriveSec(n) - ride) / access;
+            if (!isFinite(r) || r <= 0) return;
             all.push(r);
             if (byKind[n.kind]) byKind[n.kind].push(r);
         });
@@ -3329,9 +4202,10 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         } else if (navCalls > 0) {
             navBias = TP_NAV_BIAS_DEFAULT;
         }
-        // 单类样本至少 8 个才独立取分位，否则沿用全局值
+        /* 地铁样本 ≥8 才独立取分位；公交误差更大且方向单一（模型偏快），
+         * 5 个样本就比沿用「地铁主导」的全局值可靠，否则 5~7 个已复核公交站的信息被浪费。 */
         navBiasByKind.metro = byKind.metro.length >= 8 ? tpClampBias(tpBiasQuantile(byKind.metro, 0.6)) : navBias;
-        navBiasByKind.bus = byKind.bus.length >= 8 ? tpClampBias(tpBiasQuantile(byKind.bus, 0.6)) : navBias;
+        navBiasByKind.bus = byKind.bus.length >= 5 ? tpClampBias(tpBiasQuantile(byKind.bus, 0.6)) : navBias;
         navBiasStats = {
             n: all.length, p50: tpBiasPct(all, 0.5), p60: tpBiasPct(all, 0.6),
             p75: tpBiasPct(all, 0.75), p90: tpBiasPct(all, 0.9),
@@ -3341,11 +4215,11 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     }
 
     /* 第二轮只补「被偏差系数挤出圈、且只超出一点」的站：它们本来在圈外，导航是唯一能把它
-     * 拉回来的依据。已经在圈内的站不占名额——查了只会把圈缩小，解决不了遗漏。
-     * 单线路径按「最后乘坐线路」每组 1 个：线路误差沿整条线高度相关，同线多查边际信息量低。
+     * 拉回来的依据。单线路径按「最后乘坐线路」每组 1 个：线路误差沿整条线高度相关，同线多查边际信息量低。
      * 多线换乘路径单独成组：误差主要来自站内步行（龙阳路这类枢纽 TP_PLATFORM 严重低估），
      * 不能靠单线因子覆盖，另给一层总额上限。方案内锚点已证明超时、模型却说在圈内的站
-     * 再单独补一小批——不查就会原样漏进圈。 */
+     * 再单独补一小批——不查就会原样漏进圈。圈内的站只有「圈边内侧」池会补（每线最靠边的
+     * 一个），目的是修正模型偏快导致的误收，不是找遗漏。 */
     function nearMissCandidates() {
         var margin = Math.max(8 * 60, Math.round(targetSec * 0.2));
         var anchors = {};
@@ -3357,7 +4231,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             var a = anchors[n.via];
             if (!a || n.best > a.best) anchors[n.via] = n;
         });
-        var groups = {}, hubGroups = {}, midDoubt = [], uncalGroups = {}, total = 0;
+        var groups = {}, hubGroups = {}, midDoubt = [], uncalGroups = {}, edgeGroups = {}, total = 0;
         Object.keys(nodes).forEach(function (k) {
             var n = nodes[k];
             if (!kindAllowed(n.kind) || !isFinite(n.best) || n.navSec || n.navNoSol) return;
@@ -3370,13 +4244,13 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 var aRide = a.rideSec || 0;
                 var aAccess = Math.max(0, a.best - aRide);
                 // 真实接驳 = 导航到站时刻（已扣下车后步行）- 该线缩放后的乘车；口径与 aAccess 对齐
-                var aReal = navArriveSec(a) - aRide * (lineScales[a.via] || biasFor(a.kind));
+                var aReal = navArriveSec(a) - aRide * rideScaleFor(a);
                 if (aAccess >= 180 && aReal > 0) {
                     var r = aReal / aAccess;
                     if (isFinite(r)) accScale = Math.max(TP_NAV_BIAS_MIN, Math.min(TP_NAV_BIAS_MAX, r));
                 }
             }
-            var est = access * accScale + ride * (lineScales[n.via] || biasFor(n.kind));
+            var est = access * accScale + ride * rideScaleFor(n);
             /* 方案内锚点已证明至少 navMid 分钟、模型却仍在圈内：模型可能虚构了更快的
              * 换乘路径，这类站不查就会原样漏进圈。 */
             if (isFinite(n.navMid) && n.navMid > targetSec && n.best <= targetSec) {
@@ -3389,6 +4263,12 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 if (n.sure === false && !isFinite(n.navMid)) {
                     var uv = n.via || '';
                     (uncalGroups[uv] || (uncalGroups[uv] = [])).push({ key: k, gap: targetSec - est });
+                }
+                /* 线路速度已校准、模型说在内，但离边界不足 8%：这条线的圈边没有导航
+                 * 锚点，模型偏快时整段会原样留在圈里。每条线取最接近边界的一个补查。 */
+                if (n.sure !== false && !isFinite(n.navMid) && n.via &&
+                        est >= targetSec * TP_NAV_EDGE_AUDIT_NEAR) {
+                    (edgeGroups[n.via] || (edgeGroups[n.via] = [])).push({ key: k, gap: targetSec - est });
                 }
                 return;
             }
@@ -3442,10 +4322,33 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         }
         navUncalRefined = uncalPicked.length;
         out = out.concat(uncalPicked);
+        /* 圈边内侧：每条线最接近边界的那个已校准站。已有同线导航/方案内锚点的站
+         * 在上一轮就设了 navSec/navMid，不会进池；这里只补「模型说在内、其实没人核过」的边。 */
+        var edgeOut = [];
+        Object.keys(edgeGroups).forEach(function (v) {
+            var arr = edgeGroups[v].sort(function (a, b) { return a.gap - b.gap; });
+            if (arr.length) edgeOut.push(arr[0]);
+        });
+        edgeOut.sort(function (a, b) { return a.gap - b.gap; });
+        var edgePicked = [];
+        for (var e = 0; e < edgeOut.length && edgePicked.length < TP_NAV_EDGE_AUDIT_MAX; e++) {
+            if (seen[edgeOut[e].key]) continue;
+            seen[edgeOut[e].key] = 1;
+            edgePicked.push(edgeOut[e]);
+            if (navEdgeNames.length < 20) {
+                navEdgeNames.push(nodes[edgeOut[e].key].name + '/' +
+                    Math.round(nodes[edgeOut[e].key].best / 60) + '/' + (nodes[edgeOut[e].key].via || '-'));
+            }
+        }
+        navEdgeAudited = edgePicked.length;
+        out = out.concat(edgePicked);
         navRefineGroups = Object.keys(groups).length + Object.keys(hubGroups).length;
         out.sort(function (a, b) { return a.gap - b.gap; });
         var picked = out.slice(0, TP_NAV_REFINE_CAP);
-        navRefineSkipped = Math.max(0, total - (picked.length - midPicked.length - uncalPicked.length));
+        var edgeInPicked = 0;
+        edgePicked.forEach(function (x) { if (picked.indexOf(x) >= 0) edgeInPicked++; });
+        navRefineSkipped = Math.max(0, total -
+            (picked.length - midPicked.length - uncalPicked.length - edgeInPicked));
         return picked;
     }
 
@@ -3464,14 +4367,16 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         var acc = {};
         Object.keys(nodes).forEach(function (k) {
             var n = nodes[k];
-            if (!navTrusted(n) || !isFinite(n.best) || !isFinite(n.navSec) || !n.via) return;
+            if (!navTrusted(n) || !isFinite(n.navSec) || !n.via) return;
             // 只用单线路径：多线路径的误差分不清该记给哪条线
             if ((n.lineCount || 0) > 1) return;
-            if (n.best < 300 || n.navSec < 60) return;
+            // 同 computeNavBias：必须用模型遍的原始估值，n.best 在第二遍后已是锚点时间
+            var model = n.modelBest;
+            if (!isFinite(model) || model < 300 || n.navSec < 60) return;
             var ride = Math.max(0, n.rideSec || 0);
             // 乘车占比太低时，导航差值主要来自接驳/候车，解不出可靠的线路因子
             if (ride < 300 || ride < navArriveSec(n) * 0.35) return;
-            var access = Math.max(0, n.best - ride);
+            var access = Math.max(0, model - ride);
             var base = biasFor(n.kind);
             // 导航到站时刻（不含下车后步行）反解逐线因子：不然那段出站步行会被算进乘车时间，
             // 整条线被推成「车开得更慢」
@@ -3498,6 +4403,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
      * 第二遍线网已在内存（queryState 全 done），只有新出现的未知站点才补请求。 */
     function afterNav() {
         tpPersistSpeeds();
+        stage('校准导航系数');
         computeNavBias();
         /* 先补导航方案证明存在的未知线路，再谈近失与第二遍：新线路的站点还没有估值，
          * 必须等第二遍展开后才能参与边界判断；放在这里也让近失分组看到它们。 */
@@ -3515,13 +4421,15 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
          * 不缩放跑一遍，用新速度刷新模型估值，再重新反推系数（纯内存，零 API）。
          * 预跑收敛会回到这里，此时近失候选用的已是新速度下的估值。 */
         if (!preRunDone) {
+            stage('校准线路速度');
             learnedRefresh = refreshLearnedSpeeds();
             if (learnedRefresh) {
                 preRunDone = true;
                 lineScales = {};
                 timeScale = 1;
                 preRun = true;
-                Object.keys(nodes).forEach(function (k) { nodes[k].best = Infinity; });
+                stage('重算模型');
+                Object.keys(nodes).forEach(function (k) { nodes[k].best = Infinity; nodes[k].modelBest = Infinity; });
                 heap = tpMakeHeap();
                 seedNodes();
                 step();
@@ -3549,9 +4457,14 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     /* 正式第二遍：清空 best，用导航锚点与方案内锚点重新种子，带 timeScale/lineScales 松弛 */
     function finishPass() {
         var anchors = 0;
+        stage('重算模型');
         Object.keys(nodes).forEach(function (k) { if (navTrusted(nodes[k])) anchors++; });
         navAnchors = anchors;
         navPass = 2;
+        /* 第二轮补查（近失/圈边内侧）的样本也要进偏差分位：它们只锚定自己，
+         * 若不分给未复核站，同一片区的相邻站会一个被拉出圈、一个留在圈里
+         * （实测世纪大道 60.5 被核出圈、向城路 64 却因模型偏快留下）。 */
+        computeNavBias();
         // 近失补查完成后才能定逐线因子：它依赖最终一批锚点
         computeLineScales();
         // 偏差在第二遍松弛里统一生效，锚点站仍以导航原始时间为准（touch 在下面覆盖）
@@ -3573,6 +4486,10 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         Object.keys(nodes).forEach(function (k) {
             var n = nodes[k];
             if (!isFinite(n.navMid)) return;
+            mids++;
+            /* 已复核站的地板就是 navArriveSec（≤ navMid），不能再被更晚的 navMid 抬高：
+             * navMid 可能来自另一套更慢的方案，抬高会改慢已核实的到站时刻并污染逐线因子。 */
+            if (navTrusted(n)) return;
             if (n.navMid < n.best) {
                 touch(k, n.navMid, '', 0, true, 0);
             } else if (n.navMid > n.best) {
@@ -3580,7 +4497,6 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 navMidRaised++;
                 heap.push({ key: k, sec: n.navMid, p: n.navMid + (n.kind === 'bus' ? TP_BUS_QUEUE_BONUS : 0) });
             }
-            mids++;
         });
         navMidAnchors = mids;
         step();
@@ -3606,7 +4522,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         var i = 0;
         function next() {
             if (aborted()) { terminate(true); return; }
-            while (i < cands.length && areaUsed < areaCap) {
+            while (i < cands.length && areaUsed < areaCap &&
+                !(want === 'SUBWAY' && areaDry >= TP_AREA_DRY_STOP)) {
                 var n = nodes[cands[i++].key];
                 if (!n || n.areaTried || areaCovered(n)) continue;
                 remotePicked.push(n.name + '/' + Math.round(n.best / 60));
@@ -3654,12 +4571,22 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
      * 候选，每个空号一次 LineSearch，命中缓存的不占请求；补到的线路会把沿途站点写回
      * （`addLineTo`），换乘站天然与已加载线路接通，清空重跑就能延伸过去。
      * 上限不能只看已加载的最大编号——首遍只到 14 号线时 15/18 号永远补不到，所以没有
-     * 城市级上限缓存时向外多探几个编号，探到哪儿缓存下来（见 tpMetroMax）。 */
+     * 城市级上限缓存时向外多探几个编号，探到哪儿缓存下来（见 tpMetroMax）。
+     * 单轮名额被截断时记 `more`，下一轮从前沿继续，避免 18 号线因名额先被低编号用光而永远轮不到。 */
     var gapDone = false, gapTried = [], gapLoaded = [], gapSkipped = [];
     function metroMaxCached() {
         var e = tpMetroMax[cityKey];
-        if (e && e.n > 0 && Date.now() - (e.t || 0) < TP_METRO_MAX_TTL) return e.n;
-        return 0;
+        /* v:2 = 新口径：n 是「已经探测到的最大编号」，不是「已加载最大编号」。
+         * 旧缓存没有版本号，18 号线曾被在建过滤误杀后把上限钉在 14/17，之后 30 天不再补查 18。 */
+        if (e && e.v >= 2 && e.n > 0 && Date.now() - (e.t || 0) < TP_METRO_MAX_TTL) return e;
+        return null;
+    }
+    function metroMaxEntry() {
+        var e = tpMetroMax[cityKey];
+        if (!e || e.v < 2 || Date.now() - (e.t || 0) > TP_METRO_MAX_TTL) {
+            e = tpMetroMax[cityKey] = { n: 0, v: 2, none: {}, t: Date.now() };
+        }
+        return e;
     }
     function metroGapQueries() {
         var seen = {}, maxN = 0, pcount = {}, prefix = '';
@@ -3674,46 +4601,98 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         });
         // 命名前缀按已加载线路里出现最多的那个（上海/北京「地铁」、重庆「轨道交通」）
         Object.keys(pcount).forEach(function (p) { if (!prefix || pcount[p] > pcount[prefix]) prefix = p; });
-        if (!prefix || !maxN) return [];
-        var cachedMax = metroMaxCached();
-        var scanMax = cachedMax > 0 ? Math.max(cachedMax, maxN) : (maxN + 6);
-        var out = [];
-        for (var i = 1; i <= scanMax && out.length < TP_MAX_METRO_GAPS; i++) {
+        if (!prefix || !maxN) return { list: [], probed: 0, truncated: false };
+        var cached = metroMaxCached();
+        var raw = tpMetroMax[cityKey];
+        // 旧/过期缓存也保留它记的已探测编号，从该前沿继续向外探，避免高编号线丢线索
+        var rawN = raw && raw.n > 0 ? raw.n : 0;
+        var scanMax = cached ? Math.max(cached.n, maxN) : (Math.max(maxN, rawN) + 6);
+        // 上一轮被缺口上限截断：从缓存前沿继续向外探，否则 18 号线这类高编号永远轮不到
+        if (cached && cached.more) scanMax = Math.max(scanMax, cached.n + 6);
+        var none = (cached && cached.none) || {};
+        var out = [], probed = 0;
+        for (var i = 1; i <= scanMax; i++) {
+            if (out.length >= TP_MAX_METRO_GAPS) break;
+            probed = i;
             if (seen[i]) continue;
             var q = prefix + i + '号线';
+            // 近期确认「查不到这条线」的编号直接跳过；负面缓存 7 天后自动重试
+            if (none[i] && Date.now() - none[i] < TP_METRO_NONE_TTL) { gapSkipped.push(q); continue; }
             // 同一会话内已确认在建/规划（或盲查无首末班）的编号不再重复补查
             if (tpUcBlocked(cityKey, q, true)) { gapSkipped.push(q); continue; }
             out.push(q);
         }
-        return out;
+        var truncated = i <= scanMax && out.length >= TP_MAX_METRO_GAPS;
+        if (!truncated) probed = scanMax;
+        return { list: out, probed: probed, truncated: truncated };
     }
-    /* 把本轮已加载的最大编号记到城市缓存：之后各圈只补到这儿，不再盲试更大的不存在的线 */
-    function noteMetroMax() {
+    function noteMetroNone(q) {
+        var m = /(\d+)号线/.exec(q || '');
+        if (!m) return;
+        metroMaxEntry().none[parseInt(m[1], 10)] = Date.now();
+    }
+    /* 把「已探测到的最大编号」记到城市缓存：之后各圈只补到这儿，不再盲试更大的不存在的线。
+     * probed 是本轮完整枚举到的最大编号（被缺口上限截断时只到最后一个实际查过的号）；
+     * 不能再拿「已加载最大编号」当上限——某条线一次失败就会把自己永久钉在缓存之外。
+     * 只有前沿真的增长时才刷新 t；否则每次建圈都续期会让 30 天 TTL 永不到期，新开的线永远发现不了。 */
+    function noteMetroMax(probed, truncated) {
         var top = 0;
         Object.keys(routes).forEach(function (q) {
             var m = /^(地铁|轨道交通|轨道)(\d+)号线/.exec(q);
             if (m) top = Math.max(top, parseInt(m[2], 10) || 0);
         });
-        if (!(top > 0)) return;
-        var e = tpMetroMax[cityKey];
-        if (e && e.n >= top) e.t = Date.now();
-        else tpMetroMax[cityKey] = { n: top, t: Date.now() };
+        var e = metroMaxEntry();
+        var grew = false;
+        if (top > e.n) { e.n = top; grew = true; }
+        if (probed > e.n) { e.n = probed; grew = true; }
+        if (!(e.n > 0)) return;
+        e.more = !!truncated;
+        if (grew || !e.t) e.t = Date.now();
         saveJson(TP_METRO_MAX_KEY, tpMetroMax);
+    }
+    /* 专名线路是否已作为某个变体进网：LineSearch 的模糊匹配会顺带带回同族线路
+     * （查「港岛线」返回南港岛线、查「有轨电车蓉2号线」返回支线、查「佛山2号线」
+     * 返回佛山地铁2号线），这些线不必再按名字补查一遍。 */
+    function tpRouteHasLine(name) {
+        var want = tpNameLoose(name);
+        if (!want) return false;
+        var qs = Object.keys(routes);
+        for (var i = 0; i < qs.length; i++) {
+            var list = routes[qs[i]] || [];
+            for (var j = 0; j < list.length; j++) {
+                if (tpNameLoose(list[j].name) === want) return true;
+            }
+        }
+        return false;
+    }
+    function namedLineQueries() {
+        var out = [];
+        (TP_NAMED_LINES[tpCityNorm(cityKey)] || []).forEach(function (q) {
+            if (!q || routes[q] || queryState[q] || tpUcBlocked(cityKey, q, true)) return;
+            if (tpRouteHasLine(q)) return;
+            out.push(q);
+        });
+        return out;
     }
     function rescueMetroGaps(cb) {
         if (gapDone) { cb(false); return; }
         gapDone = true;
         if (want === 'BUS' || !modeAllowed('SUBWAY')) { cb(false); return; }
-        var list = metroGapQueries();
-        if (!list.length) { noteMetroMax(); cb(false); return; }
+        // 编号缺口用盲查规则；专名线路（浦江线）本身就不是编号，不能套盲查的名字/时刻校验
+        var gapInfo = metroGapQueries();
+        var list = gapInfo.list.map(function (q) { return { q: q, gap: true }; })
+            .concat(namedLineQueries().map(function (q) { return { q: q, gap: false }; }));
+        var probed = gapInfo.probed;
+        if (!list.length) { noteMetroMax(probed, gapInfo.truncated); cb(false); return; }
         estMax = Math.max(estMax, calls + list.length);
         var i = 0;
         function next() {
             if (aborted()) { terminate(true); return; }
-            if (i >= list.length) { noteMetroMax(); cb(gapLoaded.length > 0); return; }
-            var q = list[i++];
+            if (i >= list.length) { noteMetroMax(probed, gapInfo.truncated); cb(gapLoaded.length > 0); return; }
+            var item = list[i++];
+            var q = item.q;
             gapTried.push(q);
-            loadLineVariants(q, function (variants) {
+            loadLineVariants(q, function (variants, reason) {
                 if (aborted()) { terminate(true); return; }
                 if (variants && variants.length) {
                     var before = Object.keys(routes).length;
@@ -3721,11 +4700,13 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                     queryState[q] = 'done';
                     if (Object.keys(routes).length > before) gapLoaded.push(q);
                 } else {
+                    // 确认查不到这条线：写 7 天负面缓存，避免每圈都为不存在的编号重花请求
+                    if (reason === 'empty') noteMetroNone(q);
                     // 记失败，免得远端换乘补查再为这个空号花一次请求
                     queryState[q] = 'failed';
                 }
                 next();
-            }, { gap: true });
+            }, { gap: item.gap });
         }
         next();
     }
@@ -3752,7 +4733,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 discoverRemoteTransfers(function () {
                     rescueMetroGaps(function (gapLoadedAny) {
                         if (busRescuePicked.length || gapLoadedAny) {
-                            Object.keys(nodes).forEach(function (k) { nodes[k].best = Infinity; });
+                            Object.keys(nodes).forEach(function (k) { nodes[k].best = Infinity; nodes[k].modelBest = Infinity; });
                             heap = tpMakeHeap();
                             seedNodes();
                             step();
@@ -3788,25 +4769,47 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     }
 
     function nearestOnPath(path, pt) {
-        var best = -1, bd = Infinity;
-        for (var i = 0; i < path.length; i++) {
-            var d = Math.pow(path[i][0] - pt[0], 2) + Math.pow(path[i][1] - pt[1], 2);
-            if (d < bd) { bd = d; best = i; }
+        if (!path || !path.length) return { idx: -1, along: 0, off: 0 };
+        if (path.length === 1) return { idx: 0, along: 0, off: tpDist(path[0], pt) };
+        /* 返回 {idx, along, off}：idx 为最近线段的起点，along 为该段起点的沿线累计
+         * 里程，off 为点到线段的垂距（投影落在端点外时取端点距离）。支线站不在主线
+         * 折线上时，off 就是「主线投影 → 支线站」的折返距离，不能只用顶点索引差。 */
+        var best = { idx: 0, along: 0, off: Infinity }, cum = 0;
+        for (var i = 0; i < path.length - 1; i++) {
+            var a = path[i], b = path[i + 1];
+            var seg = tpDist(a, b);
+            var lat = (a[1] + b[1]) * Math.PI / 360;
+            var kx = 111320 * Math.cos(lat), ky = 110540;
+            var ax = (a[0] - pt[0]) * kx, ay = (a[1] - pt[1]) * ky;
+            var bx = (b[0] - pt[0]) * kx, by = (b[1] - pt[1]) * ky;
+            var dx = bx - ax, dy = by - ay;
+            var l2 = dx * dx + dy * dy;
+            var t = l2 > 0 ? -(ax * dx + ay * dy) / l2 : 0;
+            t = Math.max(0, Math.min(1, t));
+            var dx0 = ax + t * dx, dy0 = ay + t * dy;
+            var off = Math.sqrt(dx0 * dx0 + dy0 * dy0);
+            if (off < best.off) best = { idx: i, along: cum + seg * t, off: off };
+            cum += seg;
         }
         return best;
     }
 
     /* 按线路折线累计两站之间的实际里程。站点直线相连会低估弯折线路（尤其过江、绕行段），
-     * 同样的均速算下来时间偏短，整圈向外多扩一两站；折线缺失或站序对不上才退回直线。 */
-    function routeRunMeters(path, ia, ib, fallback) {
-        if (!path || path.length < 2 || ia < 0 || ib <= ia) return fallback;
-        var sum = 0;
-        for (var i = ia; i < ib; i++) sum += tpDist(path[i], path[i + 1]);
+     * 同样的均速算下来时间偏短，整圈向外多扩一两站；折线缺失或站序对不上才退回直线。
+     * 支线站不在折线上：区间里程 = 沿线投影差 + 两端偏离折线的折返距离，
+     * 不能只用顶点索引差（D 在支线上时 A→D 会被算成主线相邻两站）。
+     * 偏离小于 80m 视为坐标噪声，不计折返，避免普通地铁短站距被逐站放大。 */
+    function routeRunMeters(path, a, b, fallback) {
+        if (!path || path.length < 2 || !a || !b || a.idx < 0 || b.idx < 0) return fallback;
+        var offA = a.off > 80 ? a.off : 0;
+        var offB = b.off > 80 ? b.off : 0;
+        var sum = Math.abs(b.along - a.along) + offA + offB;
         return sum > 0 ? sum : fallback;
     }
 
     function finish() {
         if (finished) return;
+        stage('生成等时圈');
         var stList = [];
         Object.keys(nodes).forEach(function (k) {
             var n = nodes[k];
@@ -3816,6 +4819,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             // navMid 是方案里途经该站的下车时刻，直接导航偶尔给出更慢的一套，两者取更优。
             var trusted = navTrusted(n);
             var arr = arrivalOf(n);
+            // 同 touch 里的地板：第三轮补查/补线之后才学到的 navMid 没经过第二遍松弛
+            if (!trusted && isFinite(n.navMid) && arr < n.navMid) arr = n.navMid;
             if (!isFinite(arr) || arr > targetSec) return;
             // 到站即下车：剩余时间全部折成「从这里出发的步行半径」，不沿用高德的出站步行
             var remain = Math.max(0, targetSec - arr);
@@ -3825,7 +4830,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 via: n.via || '', lineCount: n.lineCount || 0, sure: n.sure !== false,
                 navMid: n.navMid,
                 radius: Math.max(TP_STATION_RADIUS_MIN,
-                    Math.min(TP_STATION_RADIUS_MAX, remain * walkMs / TP_DETOUR))
+                    Math.min(stationRadius, remain * walkMs / TP_DETOUR))
             });
         });
         if (!stList.length) { terminate(false, '目标时长内没有可达的公交/地铁站点'); return; }
@@ -3892,7 +4897,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     function noteNearLines(list) {
         var fresh = 0;
         (list || []).forEach(function (p) {
-            splitStationLines(p && p.address).forEach(function (ln) {
+            poiLineNames(p).forEach(function (ln) {
                 var k = String(ln).replace(/\s+/g, '');
                 if (!k || nearLineSeen[k]) return;
                 nearLineSeen[k] = 1;
@@ -3903,9 +4908,13 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     }
     function noteNearStations(list, type) {
         var fresh = 0;
+        var kind = type === '150700' ? 'bus' : 'metro';
         (list || []).forEach(function (p) {
-            var k = type + '|' + String((p && p.name) || '').replace(/\s+/g, '');
-            if (k === type + '|' || nearStationSeen[k]) return;
+            var nm = String((p && p.name) || '').replace(/\s+/g, '');
+            if (!nm) return;
+            // 按「站名组」去重：children 没生效时，同一站的多个出入口不应各算一个新站
+            var k = stationGroupKey(kind, nm);
+            if (nearStationSeen[k]) return;
             nearStationSeen[k] = 1;
             fresh++;
         });
@@ -3918,22 +4927,28 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         var q = nearQueries[qi];
         calls++;
         nearPages++;
-        var ps = new AMap.PlaceSearch({ type: q.type, pageSize: TP_AREA_PAGE, pageIndex: page, extensions: 'all' });
+        nearStats.fetch++;
+        var ps = new AMap.PlaceSearch({
+            type: q.type, pageSize: TP_AREA_PAGE, pageIndex: page, extensions: 'all'
+        });
         amapRequest('附近站点', {
-            run: function (cb) { ps.searchNearBy('', origin, nearRadius, cb); },
+            run: function (cb) { ps.searchNearBy(q.keyword || '', origin, nearRadius, cb); },
             isSuccess: function (s, r) { return s === 'complete' && !!(r && r.poiList && r.poiList.pois); },
             onDone: function (st, result) {
                 if (aborted()) { terminate(true); return; }
                 var list = st === 'success' ? ((result.poiList && result.poiList.pois) || []) : [];
                 if (st === 'success') nearOk++;
                 nearPois = nearPois.concat(list);
+                nearStats.pois += list.length;
+                if (list.length >= TP_AREA_PAGE) nearStats.fullPages++;
                 var fresh = st === 'success' ? noteNearLines(list) : 0;
                 var freshSt = st === 'success' ? noteNearStations(list, q.type) : 0;
+                nearStats.newStations += freshSt;
                 /* 翻页判据：满页（还有更多）且未到上限；公交再要求本页确实带出新线路或
-                 * 新站名（两者都没有说明这页纯属重复）。地铁站固定单页（地铁站少，
-                 * 多页只会翻出入口）。 */
+                 * 新站名（两者都没有说明这页纯属重复）。地铁站固定单页——步行半径内的
+                 * 父站一次基本取全，多翻只会重复同一批站。 */
                 var more = list.length >= TP_AREA_PAGE && page < q.pages &&
-                    (q.type === '150500' ? false : (fresh > 0 || freshSt > 0));
+                    (q.type === '150700' ? (fresh > 0 || freshSt > 0) : false);
                 if (more) { fetchNear(qi, page + 1); return; }
                 fetchNear(qi + 1, 1);
             }
@@ -3961,6 +4976,17 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         areaCenters.push({ lng: origin[0], lat: origin[1], r: Math.round(nearRadius * 0.7) });
         resolveCityFromPois(nearPois);
         absorbPois(nearPois);
+        /* 起点附近地铁站稀疏时，2000m 的常规半径可能只覆盖一两个站；
+         * 这时放大到 3000m，让一次区域检索能带回更多独立站点。密集区维持 2000m，
+         * 避免把大量远端站点和线路拉进图里。 */
+        areaRadius = TP_AREA_RADIUS;
+        if (want !== 'BUS') {
+            var metroCount = 0;
+            Object.keys(nodes).forEach(function (k) {
+                if (nodes[k].kind === 'metro') metroCount++;
+            });
+            if (metroCount < TP_AREA_SPARSE_STATIONS) areaRadius = TP_AREA_RADIUS_SPARSE;
+        }
         var seeded = seedNodes();
         if (!seeded) {
             terminate(false, nearPois.length
@@ -4364,6 +5390,7 @@ function initApp() {
         var dmRow = document.getElementById('transitDataRow');
         var dmHint = document.getElementById('transitDataHint');
         var dpRow = document.getElementById('departRow');
+        var exRow = document.getElementById('extraLineRow');
         if (!modeSel || !dmSel) return;
         function sync() {
             var transit = modeSel.value === 'SUBWAY,BUS' || modeSel.value === 'SUBWAY' || modeSel.value === 'BUS';
@@ -4372,8 +5399,9 @@ function initApp() {
             if (!transit) dmSel.value = 'legacy';
             dmSel.title = transit ? '公交/地铁等时圈的数据源' : '仅公交/地铁圈可选数据源';
             if (dmHint) dmHint.style.display = transit ? '' : 'none';
-            // 出发时段只对实时线网圈有效：高德到达圈接口没有出发时间参数
+            // 出发时段与补充线路只对实时线网圈有效：高德到达圈接口没有出发时间参数
             if (dpRow) dpRow.style.display = (transit && dmSel.value === 'precise') ? '' : 'none';
+            if (exRow) exRow.style.display = (transit && dmSel.value === 'precise') ? '' : 'none';
         }
         // 旧到达圈/Mapbox 上限 60 分钟，实时线网圈与步行/骑行可到 120。只在用户主动切换时
         // 钳制已填时长：初始化时 URL/方案包可能恢复了 90 分钟的实时圈，不能在这里抹掉。
@@ -4653,15 +5681,30 @@ function tpAlgoSig() {
     if (_tpAlgoSig !== null) return _tpAlgoSig;
     var src = String(buildTransitPreciseRing) + '|' + String(tpMakeHeap) + '|' +
         String(tpSpeedFit) + '|' + String(tpSpeedWaitFor) + '|' + String(tpLineSpeedInfo) + '|' +
+        String(tpSpeedInfoFromEntry) + '|' + String(tpSpeedHopSec) + '|' +
+        String(tpSpeedDwellSec) + '|' + String(tpSpeedAdjSamples) + '|' +
+        String(tpWeightedMedian) + '|' +
+        String(tpEntryFitWait) + '|' + String(tpCityWaitPrior) + '|' +
+        String(tpLineNorm) + '|' + String(tpNameLoose) + '|' +
+        String(tpRailName) + '|' + String(tpRegionalName) + '|' + String(tpSpeedClass) + '|' +
+        String(tpBusType) + '|' + String(tpBusName) + '|' + String(tpStripTailParens) + '|' +
+        String(poiKind) + '|' + String(poiLineNames) + '|' + String(poiAddressText) + '|' +
+        String(groupStationPois) + '|' + String(stationGroupKey) + '|' + String(stationDisplayName) + '|' +
+        JSON.stringify(TP_NAMED_LINES) + '|' + JSON.stringify(TP_LINE_QUERY_ALIAS) + '|' +
+        tpSpecialSig() + '|' +
+        String(tpFilterLineVariants) + '|' + String(tpUcKey) + '|' + String(tpUcPhaseBlocked) + '|' +
         JSON.stringify(TP_SPEED_SPEC) + '|' + TP_SPEED_VER + '|' +
         TP_NAV_CAP_MAX + '|' + TP_NAV_REFINE_CAP + '|' + TP_NAV_CAL_MAX + '|' +
         TP_NAV_REFINE_PER_LINE + '|' + TP_LINE_BIAS_MIN + '|' + TP_LINE_BIAS_MAX + '|' +
         TP_MAX_NAV_LINES + '|' + TP_MAX_BUS_AREA + '|' + TP_BUS_AREA_RATIO + '|' + TP_BUS_AREA_RADIUS + '|' +
         TP_NAV_REFINE_HUB_MAX + '|' + TP_NAV_MID_REFINE_MAX + '|' + TP_NAV_UNCAL_REFINE_MAX + '|' +
-        TP_MAX_AREA + '|' + TP_MAX_AREA_METRO + '|' + TP_AREA_RADIUS + '|' + TP_AREA_PAGE + '|' +
+        TP_NAV_EDGE_AUDIT_MAX + '|' + TP_NAV_EDGE_AUDIT_NEAR + '|' +
+        TP_MAX_AREA + '|' + TP_MAX_AREA_METRO + '|' + TP_AREA_RADIUS + '|' +
+        TP_AREA_RADIUS_SPARSE + '|' + TP_AREA_SPARSE_STATIONS + '|' + TP_METRO_KEYWORD + '|' +
+        TP_AREA_DRY_STOP + '|' + TP_AREA_PAGE + '|' +
         TP_AREA_COVER_MIN + '|' + TP_AREA_COVER_PAD + '|' + TP_MAX_METRO_GAPS + '|' +
         TP_NAV_FAR_MARGIN + '|' +
-        TP_NAV_BIAS_MAX + '|' + TP_HORIZON_RATIO + '|' + TP_SPEED.SUBWAY + '|' + TP_SPEED.BUS;
+        TP_NAV_BIAS_MAX + '|' + TP_HORIZON_RATIO;
     var h = 2166136261;
     for (var i = 0; i < src.length; i++) {
         h ^= src.charCodeAt(i);
@@ -4678,7 +5721,7 @@ function sigIsStale(sig) { return !!sig && sig.indexOf('|wd0830|') >= 0; }
 
 /* departTag = tpDepartTag(桶, 钉住时刻)：钉住时带 @HH:mm，夜间「现在出发」带 @hHH，
  * 其余保持裸桶以兼容旧缓存。 */
-function circleSig(companyId, mode, minutes, preciseFlag, dataMode, departTag) {
+function circleSig(companyId, mode, minutes, preciseFlag, dataMode, departTag, stationWalkMax) {
     var comp = companies[companyId];
     if (!comp || !comp.lnglat) return null;
     var parts = [mode, minutes, comp.lnglat.lng.toFixed(6), comp.lnglat.lat.toFixed(6)];
@@ -4691,8 +5734,10 @@ function circleSig(companyId, mode, minutes, preciseFlag, dataMode, departTag) {
         // v3 及更早的存档/方案包/分享链接仍能命中几何缓存。
         // 逐线速度指纹也进签名：学到新线路/运营图调整后，旧几何必须失效。
         // 钉住时刻也在签名里（如 wd-am@08:17）：08:17 与 08:00 的班次不同，共用几何等于抹平精度。
+        // 下车后步行上限用圈自己的快照（不是全局值）：恢复旧圈时输入框可能已经改了。
         parts.push('precise', TRANSIT_PRECISE_VER, departTag || tpDepartBucket(), currentWalkSpeed(),
-            TP_STATION_RADIUS_MAX, tpSpeedSig(comp.city || cityName), tpAlgoSig());
+            clampStationRadius(stationWalkMax) || TP_STATION_RADIUS_MAX,
+            tpSpeedSig(comp.city || cityName), tpAlgoSig());
     }
     return parts.join('|');
 }
@@ -4883,7 +5928,7 @@ function onRefreshSelected() {
         // 当前签名（不用 old.geomSig）：删缓存后重建才会真正重算。时段桶必须用圈自己的，
         // 否则「下午刷新早高峰圈」会按下午的桶查缓存，删错键、还可能命中旧几何跳过重算。
         var curSig = circleSig(old.companyId, old.mode, old.minutes, !!old.precise, old.dataMode,
-            tpDepartTag(old.departBucket, old.departPin));
+            tpDepartTag(old.departBucket, old.departPin), old.stationWalkMax);
         if (curSig && geomCache[curSig]) { delete geomCache[curSig]; persistGeomCache(); }
         var spec = { companyId: old.companyId, mode: old.mode, color: old.color, precise: old.precise, dataMode: old.dataMode };
         var wasVisible = old.visible !== false;
@@ -4939,7 +5984,7 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
     var savedSig = (opts && opts.geomSig) || '';
     if (sigIsStale(savedSig)) savedSig = '';
     var geomSig = savedSig || circleSig(companyId, mode, minutes, precise, dataMode,
-        tpDepartTag(departBucket, departPin));
+        tpDepartTag(departBucket, departPin), stationWalkMax);
     var circle = {
         id: ++circleSeq,
         companyId: companyId,
@@ -5071,7 +6116,7 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
     } else if (dataMode === 'precise') {
         // 实时线网圈：现查站点/线路并逐站松弛，再做一轮边界导航复核，约 40~90 秒，独占进度条与按钮
         // departBucket/departPin 传进建圈流程：导航复核要钉出发时刻，缓存键也要用圈自己的桶
-        var tCtrl = { aborted: false, departBucket: departBucket, departPin: departPin };
+        var tCtrl = { aborted: false, departBucket: departBucket, departPin: departPin, stationWalkMax: circle.stationWalkMax };
         var tFinished = false;
         function onTransitDone(polys, cancelled, errMsg, stats) {
             if (tFinished) return;
@@ -5104,10 +6149,16 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
             }
         }
         beginCircleWork(circle, true);
+        /* 重试只重发「当前在途」的高德请求：旧回调与 15s 超时整批作废、换一次新请求，
+         * 调用方仍停在原状态，进度条与已查线路/已复核导航样本都不会丢。 */
+        function retryTransit() {
+            if (apiRetryInFlight()) { toast('已重发当前高德请求，查询继续'); return; }
+            toast('当前没有待重发的高德请求：可能正在本地重算模型，请稍候');
+        }
         progressShow('实时' + MODE_LABEL[mode] + '圈计算中…', function () {
             tCtrl.aborted = true;
             onTransitDone(null, true);
-        });
+        }, retryTransit);
         buildTransitPreciseRing(comp, mode, minutes, function (d, total, text) {
             progressUpdate(d, total, text);
         }, onTransitDone, tCtrl);
@@ -6119,10 +7170,13 @@ function normalizeLineStops(via) {
 
 // bus stop 的 address 是「167路;18路…」，地铁站是「1号线;2号线」；只保留像线路名的片段
 function looksLikeLineName(s) {
-    if (!s || s.length > 20) return false;
-    if (/[市区县镇街道号]$/.test(s)) return false;
-    if (/在建|规划|拟建|暂缓/.test(s)) return false;   // 站点 address 里会混入「(在建)19号线」
-    return /路|线/.test(s);
+    /* 先剥方向后缀再判长度：公交 address 常带「(中山公园地铁站--金汇南路吴中路)」，
+     * 整串超过 20 字会被直接丢掉，857路/陆家嘴金融城4路这类线路因此整条漏检。 */
+    var t = tpStripTailParens(String(s || '').trim());
+    if (!t || t.length > 40) return false;
+    if (/[市区县镇街道号]$/.test(t)) return false;
+    if (/在建|规划|拟建|暂缓/.test(t)) return false;   // 站点 address 里会混入「(在建)19号线」
+    return /路|线/.test(t);
 }
 
 /* ---------- 在建/规划线路过滤 ----------
@@ -6136,20 +7190,70 @@ function looksLikeLineName(s) {
  *   weak   —— 编号缺口盲查的新响应完全没有首末班时间；只拦同一会话里的盲查，
  *             不拦站点地址/导航证据加载，也不写空缓存，避免把「只是缺时刻数据」的
  *             真实线路在 30 天缓存期内永久拉黑。 */
-var tpUcState = { strong: {}, weak: {} };
+var tpUcState = { strong: {}, weak: {}, phaseStops: {} };
+/* 线路编号只代表「整条线」；分期段（18号线二期）必须单独成键，否则会把运营中的
+ * 18 号线主线一起拉黑。上海 18 号线二期在建、主线正常运营，实测整条 18 号线消失后
+ * 银南大厦连御桥/下沙都到不了。 */
+function tpUcBaseKey(name) {
+    // 先剥掉「(在建)」前缀，否则 tpLineNorm 会从头截断成空串，n:20 之类的键就丢了
+    var raw = String(name || '').replace(/\s+/g, '')
+        .replace(/^[（(](?:在建|规划|拟建|暂缓|未开通)[）)]/, '');
+    var nm = tpLineNorm(raw) || raw;
+    /* 只有「[城市/地铁]N号线」这种编号线才归一成 n:N。有轨电车蓉2号线、S1号线
+     * 里的数字不是线路编号，套 n:2/n:1 会与同城地铁共键——成都一条 (在建)2号线
+     * 曾把有轨电车蓉2号线一起拉黑，S1号线也会被 1 号线的在建标记误伤。 */
+    if (/有轨|轻轨|单轨|磁浮|磁悬浮|云巴|空轨|APM|胶轮|捷运|铁路|城际/i.test(nm)) return nm;
+    var m = /^(?:[\u4e00-\u9fa5]{2,4})?(\d+)号线/.exec(nm);
+    return m ? ('n:' + m[1]) : nm;   // 20号线东延伸 / 地铁20号线 / 成都地铁2号线 → n:20/n:2
+}
+function tpUcPhase(name) {
+    var raw = String(name || '').replace(/\s+/g, '');
+    var nm = tpLineNorm(raw);
+    var m = /^\D*\d+号线(.*)$/.exec(nm);
+    var tail = m ? m[1] : '';
+    // tpLineNorm 会把括号连同内容一起剪掉，「18号线(二期)」要回原文再看一眼
+    if (!tail) tail = raw.replace(/^.*?\d+号线/, '');
+    if (!tail) return '';
+    var pm = /(一期|二期|三期|四期|五期|东延|西延|南延|北延|延伸|支线|中段|段)/.exec(tail);
+    return pm ? pm[1] : '';
+}
 function tpUcKey(name) {
-    var nm = tpLineNorm(name);
-    var m = /(\d+)号线/.exec(nm);
-    return m ? ('n:' + m[1]) : nm;   // 20号线东延伸 / 地铁20号线 → n:20
+    var base = tpUcBaseKey(name);
+    var ph = tpUcPhase(name);
+    return ph ? (base + '#' + ph) : base;
 }
 function tpUcBlocked(cityKey, name, includeWeak) {
     if (!cityKey || !name) return false;
     var k = cityKey + '|' + tpUcKey(name);
     return !!(tpUcState.strong[k] || (includeWeak && tpUcState.weak[k]));
 }
-function tpUcMark(kind, cityKey, name) {
+function tpUcMark(kind, cityKey, name, stopName) {
     if (!cityKey || !name || !tpUcState[kind]) return;
-    tpUcState[kind][cityKey + '|' + tpUcKey(name)] = 1;
+    /* 名称/状态证据（无 stopName）直接拦整条线；站点地址证据只记在建站名，分期段
+     * 同时记分期键。整条线是否拦由返回站序是否包含这些在建站决定——否则
+     * 「(在建)18号线」这种泛化地址会把运营中的 18 号线主线一起拉黑。 */
+    if (!stopName || tpUcPhase(name)) {
+        tpUcState[kind][cityKey + '|' + tpUcKey(name)] = 1;
+    }
+    if (stopName) {
+        var bk = cityKey + '|' + tpUcBaseKey(name);
+        (tpUcState.phaseStops[bk] || (tpUcState.phaseStops[bk] = {}))[tpUcStopName(stopName)] = 1;
+    }
+}
+function tpUcStopName(name) {
+    return stationDisplayName('metro', name)
+        .replace(/[（(].*$/, '').replace(/站$/, '');
+}
+/* 返回站序里出现任一分期在建站 → 这条很可能是「整条在建」的盲查结果。
+ * 18 号线主线 26 站、二期通南路等不在其中，因此不会被误判。 */
+function tpUcPhaseBlocked(cityKey, name, it) {
+    var marks = tpUcState.phaseStops[cityKey + '|' + tpUcBaseKey(name)];
+    if (!marks) return false;
+    var stops = (it && it.s) || [];
+    for (var i = 0; i < stops.length; i++) {
+        if (marks[tpUcStopName(stops[i] && stops[i][0])]) return true;
+    }
+    return false;
 }
 /* gap=true 表示「编号缺口盲查」：额外要求线路名匹配请求编号，且仅对新响应要求
  * 有首末班时间；站点地址/导航证据加载不套这些规则。 */
@@ -6172,6 +7276,12 @@ function tpFilterLineVariants(cityKey, q, variants, gap, fresh) {
         }
         // 强证据 3：站点 POI 地址已标记该线在建（见 absorbPois）
         if (tpUcBlocked(cityKey, nm, gap)) { rejected.push(nm); return; }
+        /* 分期段在建不能拉黑整条运营线：只有返回站序真的包含该期在建站，
+         * 才说明查到的就是未开通的那一段（20号线一期东段）；18号线主线不含二期站，放行。 */
+        if (tpUcPhaseBlocked(cityKey, nm, it)) {
+            tpUcMark('strong', cityKey, nm);
+            rejected.push(nm); return;
+        }
 
         // 盲查必须真的是请求的那条轨道线，避免「20路」之类模糊命中
         if (gap && qm) {
@@ -6199,11 +7309,42 @@ function splitStationLines(addr) {
     return String(addr).split(/[;；,，、|/]/).map(function (s) { return s.trim(); }).filter(looksLikeLineName);
 }
 
+/* children=1 时地铁出入口会挂在父站下面，线路名可能只写在子 POI 的 address 上。
+ * 父站与子站都要读，否则父站会被当成「没有线路」再花一次周边搜索。 */
+function poiLineNames(p) {
+    var out = [];
+    function take(x) {
+        if (!x) return;
+        splitStationLines(x.address).forEach(function (ln) { out.push(ln); });
+        if (Array.isArray(x.children)) x.children.forEach(take);
+    }
+    take(p);
+    return out;
+}
+/* 在建/规划标记也可能写在子 POI 上，判断时不能只看父站 address */
+function poiAddressText(p) {
+    var parts = [];
+    function take(x) {
+        if (!x) return;
+        if (x.address) parts.push(String(x.address));
+        if (Array.isArray(x.children)) x.children.forEach(take);
+    }
+    take(p);
+    return parts.join(';');
+}
+/* 类型码 1505xx 都是地铁站/出入口；只看 type 文本会漏掉「出入口」这类没有「地铁」字样的 POI */
+function poiKind(p) {
+    var tc = String((p && p.typecode) || '');
+    return (tc.indexOf('1505') === 0 || String((p && p.type) || '').indexOf('地铁') >= 0) ? 'metro' : 'bus';
+}
+
 function stationGroupKey(kind, rawName) {
     var n = String(rawName || '').replace(/\s+/g, '');
     if (kind === 'metro') {
         n = n.replace(/[（(]地铁站[)）]/g, '');
         n = n.replace(/地铁站.*$/, '');
+        // children 不可用或返回平铺结果时，把「人民广场1号口/出入口」并回「人民广场」
+        n = n.replace(/(\d+号口|出入口).*$/, '');
     } else {
         n = n.replace(/[（(]公交站[)）]/g, '');
     }
@@ -6215,6 +7356,7 @@ function stationDisplayName(kind, rawName) {
     if (kind === 'metro') {
         n = n.replace(/[（(]地铁站[)）]/g, '');
         n = n.replace(/地铁站.*$/, '');
+        n = n.replace(/(\d+号口|出入口).*$/, '');
         return n;
     }
     return n.replace(/[（(]公交站[)）]/g, '');
@@ -6236,7 +7378,7 @@ function groupStationPois(pois, kind) {
         // 同名站点（如地铁多个出入口、路口两侧公交站）合并；取最近的一个作为步行目标
         var dist = (p.distance != null && isFinite(p.distance)) ? p.distance : Infinity;
         if (dist < g.distance) { g.distance = dist; g.location = p.location; }
-        splitStationLines(p.address).forEach(function (ln) {
+        poiLineNames(p).forEach(function (ln) {
             if (g._seen[ln]) return;
             g._seen[ln] = true;
             g.lineNames.push(ln);
@@ -7520,7 +8662,7 @@ function applyState(state, merge) {
         circles.forEach(function (c) {
             var sk0 = sigIsStale(c.geomSig) ? '' : (c.geomSig || '');
             existingSigs[sk0 || circleSig(c.companyId, c.mode, c.minutes, !!c.precise, c.dataMode,
-                tpDepartTag(c.departBucket, c.departPin))] = true;
+                tpDepartTag(c.departBucket, c.departPin), c.stationWalkMax)] = true;
         });
     }
     var savedCircles = state.circles || [];
@@ -7537,7 +8679,7 @@ function applyState(state, merge) {
         // 旧存档没有 geomSig 才退回当前签名（一次性 miss，重建后会写入 state）。
         var sig = sigIsStale(c.geomSig) ? '' : (c.geomSig || '');
         sig = sig || circleSig(cid, c.mode, c.minutes, preciseFlag, dataMode,
-            tpDepartTag(c.departBucket, c.departPin));
+            tpDepartTag(c.departBucket, c.departPin), c.stationWalkMax);
         if (merge) {
             if (existingSigs[sig]) { res.skipped++; return; }
             existingSigs[sig] = true;
@@ -7638,7 +8780,7 @@ function collectGeomForExport(state) {
         if (!companies[c.companyId]) return;
         var k0 = sigIsStale(c.geomSig) ? '' : (c.geomSig || '');
         var storedKey = k0 || circleSig(c.companyId, c.mode, c.minutes, !!c.precise, c.dataMode,
-            tpDepartTag(c.departBucket, c.departPin));
+            tpDepartTag(c.departBucket, c.departPin), c.stationWalkMax);
         var e = geomCache[storedKey];
         if (!e || !e.g) return;
         out[storedKey] = { t: e.t, g: e.g };
