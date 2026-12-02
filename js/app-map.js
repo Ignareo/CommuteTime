@@ -603,9 +603,7 @@ function renderChips() {
     updateActionStates();
 }
 
-function renderCompanySelects() {
-    var list = companyList();
-    var sel = document.getElementById('circleCompany');
+function fillCompanySelect(sel, list) {
     var prev = sel.value;
     sel.innerHTML = '';
     list.forEach(function (c) {
@@ -615,31 +613,19 @@ function renderCompanySelects() {
         sel.appendChild(opt);
     });
     if (!list.length) {
-        var opt0 = document.createElement('option');
-        opt0.value = '';
-        opt0.textContent = '先添加起点';
-        sel.appendChild(opt0);
+        var opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = '先添加起点';
+        sel.appendChild(opt);
     } else if (prev && companies[prev]) {
         sel.value = prev;
     }
+}
+function renderCompanySelects() {
+    var list = companyList();
+    fillCompanySelect(document.getElementById('circleCompany'), list);
     // 附近车站的起点选择（与等时圈独立）
-    var stSel = document.getElementById('stationCompany');
-    var stPrev = stSel.value;
-    stSel.innerHTML = '';
-    list.forEach(function (c) {
-        var opt = document.createElement('option');
-        opt.value = c.id;
-        opt.textContent = c.name;
-        stSel.appendChild(opt);
-    });
-    if (!list.length) {
-        var optSt = document.createElement('option');
-        optSt.value = '';
-        optSt.textContent = '先添加起点';
-        stSel.appendChild(optSt);
-    } else if (stPrev && companies[stPrev]) {
-        stSel.value = stPrev;
-    }
+    fillCompanySelect(document.getElementById('stationCompany'), list);
     // 排序下拉：保留 max/dist，动态追加每个起点
     var sortSel = document.getElementById('sortBy');
     var sortPrev = sortSel.value || 'max';

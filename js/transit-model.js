@@ -1160,22 +1160,16 @@ function tpNavKey(cityKey, origin, node, tag) {
 /* 出发时段选择器：③（实时圈的数据源行）与 ④（批量算通勤）两处入口共用同一状态，
  * 任一处改动都同步另一处。只影响新建/刷新的圈与之后发起的批量通勤，
  * 已在图上的圈保持自己的时段快照（改选择器不会偷偷重算旧圈）。 */
-function departSelects() {
+function departEls(ids) {
     var out = [];
-    ['departMode', 'commuteDepartMode'].forEach(function (id) {
+    ids.forEach(function (id) {
         var el = document.getElementById(id);
         if (el) out.push(el);
     });
     return out;
 }
-function departTimeInputs() {
-    var out = [];
-    ['departTime', 'commuteDepartTime'].forEach(function (id) {
-        var el = document.getElementById(id);
-        if (el) out.push(el);
-    });
-    return out;
-}
+function departSelects() { return departEls(['departMode', 'commuteDepartMode']); }
+function departTimeInputs() { return departEls(['departTime', 'commuteDepartTime']); }
 function renderDepartSelects() {
     var custom = tpIsCustomPick(tpDepartPick);
     departSelects().forEach(function (sel) {

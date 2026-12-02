@@ -457,21 +457,17 @@ function amapRequest(label, opts) {
 }
 
 /* ============ 通勤结果缓存（同起点坐标 + 同候选点跨会话复用，省配额） ============ */
-var commuteCache = {};
-try {
-    commuteCache = JSON.parse(localStorage.getItem('house_tool_commute_cache') || '{}') || {};
-} catch (e) { commuteCache = {}; }
+// loadJson 的 fallback 处理 null/解析失败；再补一次 || {} 以保持旧版对 0/false/'' 的回退口径
+var commuteCache = loadJson('house_tool_commute_cache', {}) || {};
 
 function persistCommuteCache() {
-    try {
-        var keys = Object.keys(commuteCache);
-        if (keys.length > 900) {
-            var trimmed = {};
-            keys.slice(-500).forEach(function (k) { trimmed[k] = commuteCache[k]; });
-            commuteCache = trimmed;
-        }
-        localStorage.setItem('house_tool_commute_cache', JSON.stringify(commuteCache));
-    } catch (e) { /* 存储满等异常情况静默忽略 */ }
+    var keys = Object.keys(commuteCache);
+    if (keys.length > 900) {
+        var trimmed = {};
+        keys.slice(-500).forEach(function (k) { trimmed[k] = commuteCache[k]; });
+        commuteCache = trimmed;
+    }
+    saveJson('house_tool_commute_cache', commuteCache);
 }
 
 // 批量计算时每个 item 都会调用，防抖合并写盘，避免几百次整包序列化卡顿

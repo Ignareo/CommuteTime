@@ -562,11 +562,11 @@ window.addEventListener('popstate', function () {
 });
 
 /* 全城视图配色：≤40 绿、≤50 黄、≤60 橙、>60 红、无数据灰（单位：分钟，见 renderLegend 标题） */
-var CITY_COLORS = ['#059669', '#d97706', '#ea580c', '#dc2626', '#9ca3af'];
 var CITY_LEGEND = [
     ['#059669', '≤40'], ['#d97706', '≤50'], ['#ea580c', '≤60'],
     ['#dc2626', '>60'], ['#9ca3af', '暂无数据']
 ];
+var CITY_COLORS = CITY_LEGEND.map(function (it) { return it[0]; });
 function cityColorIdx(mins) {
     if (mins == null || !isFinite(mins)) return 4;
     if (mins <= 40) return 0;
@@ -576,11 +576,11 @@ function cityColorIdx(mins) {
 }
 
 /* 单站视图配色：≤15 深绿、≤30 绿、≤45 黄、≤60 橙、>60 红、无数据灰（单位：分钟，见 renderLegend 标题） */
-var ORIGIN_COLORS = ['#047857', '#059669', '#d97706', '#ea580c', '#dc2626', '#9ca3af'];
 var ORIGIN_LEGEND = [
     ['#047857', '≤15'], ['#059669', '≤30'], ['#d97706', '≤45'],
     ['#ea580c', '≤60'], ['#dc2626', '>60'], ['#9ca3af', '不可达/无数据']
 ];
+var ORIGIN_COLORS = ORIGIN_LEGEND.map(function (it) { return it[0]; });
 function originColorIdx(mins) {
     if (mins == null || !isFinite(mins)) return 5;
     if (mins <= 15) return 0;

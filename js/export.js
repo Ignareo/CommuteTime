@@ -433,8 +433,9 @@ function onImportPackage() {
     }, 700);
 }
 
-/* GCJ02 → WGS84 近似转换（中国大陆范围内有效） */
-function gcj02towgs84(lng, lat) {
+/* GCJ02/WGS84 互转：偏移量的算法相同，仅方向相反。
+ * GCJ02 → WGS84 用于导出 WGS84 坐标；反向用于把 Mapbox 结果转回高德坐标系。 */
+function gcjShift(lng, lat, sign) {
     var pi = 3.1415926535897932384626, ee = 0.00669342162296594323, a = 6378245.0;
     var dlat = transformlat(lng - 105.0, lat - 35.0);
     var dlng = transformlng(lng - 105.0, lat - 35.0);
@@ -443,20 +444,10 @@ function gcj02towgs84(lng, lat) {
     var sqrtmagic = Math.sqrt(magic);
     dlat = (dlat * 180.0) / ((a * (1 - ee)) / (magic * sqrtmagic) * pi);
     dlng = (dlng * 180.0) / (a / sqrtmagic * Math.cos(radlat) * pi);
-    return [lng - dlng, lat - dlat];
+    return [lng + sign * dlng, lat + sign * dlat];
 }
-/* WGS84 → GCJ02 近似转换（Mapbox 返回 WGS84，需转回高德坐标系显示） */
-function wgs84togcj02(lng, lat) {
-    var pi = 3.1415926535897932384626, ee = 0.00669342162296594323, a = 6378245.0;
-    var dlat = transformlat(lng - 105.0, lat - 35.0);
-    var dlng = transformlng(lng - 105.0, lat - 35.0);
-    var radlat = lat / 180.0 * pi;
-    var magic = 1 - ee * Math.sin(radlat) * Math.sin(radlat);
-    var sqrtmagic = Math.sqrt(magic);
-    dlat = (dlat * 180.0) / ((a * (1 - ee)) / (magic * sqrtmagic) * pi);
-    dlng = (dlng * 180.0) / (a / sqrtmagic * Math.cos(radlat) * pi);
-    return [lng + dlng, lat + dlat];
-}
+function gcj02towgs84(lng, lat) { return gcjShift(lng, lat, -1); }
+function wgs84togcj02(lng, lat) { return gcjShift(lng, lat, 1); }
 function transformlat(lng, lat) {
     var pi = 3.1415926535897932384626;
     var ret = -100.0 + 2.0 * lng + 3.0 * lat + 0.2 * lat * lat + 0.1 * lng * lat + 0.2 * Math.sqrt(Math.abs(lng));
