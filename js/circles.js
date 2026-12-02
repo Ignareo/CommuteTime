@@ -140,20 +140,8 @@ function storeGeom(sig, polygons) {
 
 function fetchGeom(sig) {
     if (typeof LZString === 'undefined' || !sig) return null;
-    var e = geomCache[sig];
-    if (!e || !e.g) return null;
-    if (Date.now() - e.t > GEOM_CACHE_TTL) { delete geomCache[sig]; persistGeomCache(); return null; }
-    try {
-        var s = LZString.decompressFromUTF16(e.g);
-        if (!s) return null;
-        var polys = JSON.parse(s);
-        if (!polys || !polys.length) return null;
-        return polys;
-    } catch (err) {
-        delete geomCache[sig];
-        persistGeomCache();
-        return null;
-    }
+    return readCompressedEntry(geomCache, sig, GEOM_CACHE_TTL, persistGeomCache,
+        function (polys) { return !!(polys && polys.length); });
 }
 
 function fmtTime(ts) {

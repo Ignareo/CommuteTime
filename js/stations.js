@@ -58,17 +58,7 @@ function stationLineCacheKey(city, line) {
 }
 
 function readStationLineCache(key) {
-    var e = stationLineCache[key];
-    if (!e || !e.g) return null;
-    if (Date.now() - e.t > STATION_LINE_CACHE_TTL) { delete stationLineCache[key]; persistStationLineCache(); return null; }
-    try {
-        var s = LZString.decompressFromUTF16(e.g);
-        return s ? JSON.parse(s) : null;
-    } catch (err) {
-        delete stationLineCache[key];
-        persistStationLineCache();
-        return null;
-    }
+    return readCompressedEntry(stationLineCache, key, STATION_LINE_CACHE_TTL, persistStationLineCache);
 }
 
 function writeStationLineCache(key, val) {
@@ -653,7 +643,8 @@ function ensureStationInfoWindow() {
     return stationInfoWindow;
 }
 
-function showLineStopInfo(st) {
+/* 车站详情：线路徽标组装与弹窗打开逻辑相同，仅副标题和空态占位不同 */
+function openStationBadgeInfo(st, subtitle, emptyText) {
     var iw = ensureStationInfoWindow();
     var badges = st.lines.map(function (l) {
         return '<span class="badge" style="background:' + (l.color || '#6b7280') + '">' + escapeHtml(l.name) + '</span>';
@@ -661,11 +652,14 @@ function showLineStopInfo(st) {
     iw.setContent(
         '<div style="font-size:13px;padding:4px 6px;max-width:280px">' +
         '<b>' + (st.kind === 'metro' ? '🚇 ' : '🚌 ') + escapeHtml(st.name) + '</b><br>' +
-        '<span style="font-size:12px;color:#6b7280">' + st.lines.length + ' 条线路经过</span>' +
-        '<div style="margin-top:5px;max-height:140px;overflow:auto">' + badges + '</div>' +
+        '<span style="font-size:12px;color:#6b7280">' + subtitle + '</span>' +
+        '<div style="margin-top:5px;max-height:140px;overflow:auto">' + (badges || emptyText) + '</div>' +
         '</div>'
     );
     iw.open(map, st.location);
+}
+function showLineStopInfo(st) {
+    openStationBadgeInfo(st, st.lines.length + ' 条线路经过', '');
 }
 
 function setHoveredStationLine(line) {
@@ -757,18 +751,8 @@ function fitStationLines() {
 }
 
 function showStationInfo(s) {
-    var iw = ensureStationInfoWindow();
-    var badges = s.lines.map(function (l) {
-        return '<span class="badge" style="background:' + (l.color || '#6b7280') + '">' + escapeHtml(l.name) + '</span>';
-    }).join('');
-    iw.setContent(
-        '<div style="font-size:13px;padding:4px 6px;max-width:280px">' +
-        '<b>' + (s.kind === 'metro' ? '🚇 ' : '🚌 ') + escapeHtml(s.name) + '</b><br>' +
-        '<span style="font-size:12px;color:#6b7280">步行 ' + stationWalkLabel(s.walkSec) + ' · ' + s.lines.length + ' 条线路</span>' +
-        '<div style="margin-top:5px;max-height:140px;overflow:auto">' + (badges || '<span style="font-size:12px;color:#9ca3af">无线路信息</span>') + '</div>' +
-        '</div>'
-    );
-    iw.open(map, s.location);
+    openStationBadgeInfo(s, '步行 ' + stationWalkLabel(s.walkSec) + ' · ' + s.lines.length + ' 条线路',
+        '<span style="font-size:12px;color:#9ca3af">无线路信息</span>');
 }
 
 function stationLinePointNearCenter(line) {
@@ -801,15 +785,7 @@ function showStationLineInfo(line, at) {
 function renderStationWalkChips() {
     var box = document.getElementById('stationWalkChips');
     if (!box) return;
-    box.innerHTML = '';
-    [5, 10, 15, 20].forEach(function (m) {
-        var b = document.createElement('button');
-        b.type = 'button';
-        b.className = 'ghost min-chip';
-        b.textContent = m + ' 分钟';
-        b.onclick = function () { document.getElementById('stationWalkMin').value = m; };
-        box.appendChild(b);
-    });
+    fillMinuteChips(box, [5, 10, 15, 20], 'stationWalkMin');
 }
 
 function renderStationPanel() {

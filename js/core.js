@@ -289,24 +289,28 @@ document.getElementById('progRetry').onclick = function () {
     });
 })();
 
-/* 时长快捷 chips：实时线网圈到 120 分钟，步行/骑行到 90，旧到达圈/Mapbox 到 60；点击填入输入框，仍可手输 */
+/* 时长快捷 chips 的通用渲染：点击把分钟数写入目标输入框，仍可手输 */
+function fillMinuteChips(box, values, targetId) {
+    box.innerHTML = '';
+    values.forEach(function (m) {
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'ghost min-chip';
+        b.textContent = m + ' 分钟';
+        b.onclick = function () { document.getElementById(targetId).value = m; };
+        box.appendChild(b);
+    });
+}
+/* 时长快捷 chips：实时线网圈到 120 分钟，步行/骑行到 90，旧到达圈/Mapbox 到 60 */
 function renderMinChips() {
     var box = document.getElementById('minChips');
-    box.innerHTML = '';
     var mode = document.getElementById('mode').value;
     var isTransit = mode === 'SUBWAY,BUS' || mode === 'SUBWAY' || mode === 'BUS';
     var precise = isTransit && (document.getElementById('transitDataMode') || {}).value === 'precise';
     var opts = precise ? [15, 30, 45, 60, 90, 120]
         : (mode === 'walk' || mode === 'ride') ? [15, 30, 45, 60, 90]
         : [15, 30, 45, 60];
-    opts.forEach(function (m) {
-        var b = document.createElement('button');
-        b.type = 'button';
-        b.className = 'ghost min-chip';
-        b.textContent = m + ' 分钟';
-        b.onclick = function () { document.getElementById('minutes').value = m; };
-        box.appendChild(b);
-    });
+    fillMinuteChips(box, opts, 'minutes');
 }
 document.getElementById('mode').onchange = renderMinChips;
 var dmChips = document.getElementById('transitDataMode');
@@ -489,6 +493,24 @@ function loadJson(key, fallback) {
 }
 function saveJson(key, value) {
     try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* 配额满时静默忽略 */ }
+}
+/* lz-string 压缩缓存的通用读取：TTL 过期或解压/解析失败即删条目并回写；
+ * 解压为空串属于旧数据，只返回 null、不删（与既有圈几何/线路缓存口径一致）。
+ * validate 可选，用于额外拒绝空几何。 */
+function readCompressedEntry(cache, key, ttl, persist, validate) {
+    var e = cache[key];
+    if (!e || !e.g) return null;
+    if (Date.now() - e.t > ttl) { delete cache[key]; persist(); return null; }
+    try {
+        var s = LZString.decompressFromUTF16(e.g);
+        if (!s) return null;
+        var v = JSON.parse(s);
+        return validate && !validate(v) ? null : v;
+    } catch (err) {
+        delete cache[key];
+        persist();
+        return null;
+    }
 }
 
 var geocodeCache = loadJson(GEO_CACHE_KEY, {});
