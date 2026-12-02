@@ -151,12 +151,6 @@
         background: transparent; border: none; color: #6b7280; font-size: 16px;
     }
     .modal-close:hover { color: #111827; background: #f3f4f6; border-radius: 6px; }
-    #mapLegend {
-        position: absolute; right: 12px; bottom: 24px; z-index: 10;
-        background: rgba(255,255,255,.92); border: 1px solid #e5e7eb; border-radius: 6px;
-        padding: 5px 10px; font-size: 12px; color: #374151; pointer-events: none;
-        box-shadow: 0 2px 8px rgba(0,0,0,.1);
-    }
     .info-icon { position: relative; cursor: help; color: #6b7280; font-size: 13px; align-self: center; }
     .info-icon:hover, .info-icon:focus { color: #2563eb; }
     .info-tip {

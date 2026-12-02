@@ -70,7 +70,6 @@
         background: rgba(17,24,39,.9); color: #fff; padding: 8px 18px; border-radius: 6px;
         font-size: 13px; z-index: 1100; display: none; max-width: 80%;
     }
-    details summary { font-size: 12px; color: #6b7280; cursor: pointer; }
     .rank-table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 6px; }
     .rank-table th, .rank-table td { padding: 4px 6px; text-align: left; border-bottom: 1px solid #f3f4f6; white-space: nowrap; }
     .rank-table th { color: #6b7280; font-weight: 600; position: sticky; top: 0; background: #fff; }
@@ -78,7 +77,6 @@
     .rank-table td.lines { white-space: normal; color: #6b7280; font-size: 11px; }
     .rank-table tbody tr { cursor: pointer; }
     .rank-table tbody tr:hover { background: #f9fafb; }
-    .rank-table tbody tr.active { background: #eff6ff; }
     .dest-item {
         display: flex; align-items: center; gap: 6px; font-size: 13px;
         padding: 5px 6px; border: 1px solid #e5e7eb; border-radius: 6px; margin-top: 5px; cursor: pointer;
@@ -100,7 +98,6 @@
     #legend .lg-dep { margin-top: 6px; padding-top: 4px; border-top: 1px solid #e5e7eb; color: #6b7280; }
     #legend .lg-item { display: flex; align-items: center; gap: 6px; margin-top: 2px; }
     #legend .lg-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
-    .mdot { width: 14px; height: 14px; border-radius: 50%; border: 2px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.45); }
     .origin-dot {
         width: 22px; height: 22px; border-radius: 50%; background: #2563eb;
         border: 3px solid #fff; box-shadow: 0 1px 8px rgba(0,0,0,.5);
@@ -261,7 +258,7 @@
                 <div id="destList"></div>
             </section>
         </div>
-        <div id="panelFooter"><span id="footerText"></span><button id="rekeyBtn" class="link-btn" type="button">重新配置密钥</button></div>
+        <div id="panelFooter"><button id="rekeyBtn" class="link-btn" type="button">重新配置密钥</button></div>
     </aside>
     <div id="container">
         <button id="mobileBackBtn">← 返回全城视图</button>
@@ -761,7 +758,6 @@ function selectCity(city) {
         avgFilterMax = 0;
         document.getElementById('avgFilter').value = '0';
         buildLineChips();
-        renderFooter();
         renderRankTable();
         drawCityView();
         fitGroups();
@@ -779,11 +775,6 @@ function selectCity(city) {
         document.getElementById('rankCount').textContent = '';
         toast('城市数据加载失败，请检查 data/' + city + '/ 是否存在', 5000);
     });
-}
-
-function renderFooter() {
-    // 口径说明已移至地图图例（出发口径）与数据文档，页脚仅保留密钥入口
-    document.getElementById('footerText').textContent = '';
 }
 
 function loadRows(gid) {

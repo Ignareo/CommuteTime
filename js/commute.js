@@ -230,12 +230,6 @@ function pointInMP(pt, mp) {
     return false;
 }
 
-function isInDiff(lnglat) {
-    if (!diffOnly || (!diffGeomA && !diffGeomB)) return true;
-    var pt = [lnglat.lng, lnglat.lat];
-    return (diffGeomA && pointInMP(pt, diffGeomA)) || (diffGeomB && pointInMP(pt, diffGeomB));
-}
-
 // 当前地图实际显示的区域：交集和差集取并（两开关可同时开拼出完整 Venn）
 function inShownRegion(lnglat) {
     var useI = intersectOnly && !!intersectGeom;
