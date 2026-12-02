@@ -877,7 +877,9 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         return tpRailName(navLineName(bl), bl.type) ? 'SUBWAY' : 'BUS';
     }
 
-    function navPlanKind(plan) {
+    /* 方案构成扫描：navPlanKind 与 navPlanUsable 必须共用同一判据，否则同一套方案
+     * 在一个地方算「纯地铁」、另一个地方算「混乘」，锚点与圈类型会互相打架。 */
+    function planComposition(plan) {
         var metro = false, bus = false, other = false;
         (plan.segments || []).forEach(function (sg) {
             var key = navSegModeKey(sg);
@@ -886,9 +888,13 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             // 火车/出租车与步行不同：它们会改变方案构成，不能让「地铁+火车」冒充全程地铁。
             else if (key === 'RAILWAY' || key === 'TAXI') other = true;
         });
-        if (other) return 0;
-        if (metro && !bus) return 1;
-        if (bus && !metro) return 2;
+        return { metro: metro, bus: bus, other: other };
+    }
+    function navPlanKind(plan) {
+        var c = planComposition(plan);
+        if (c.other) return 0;
+        if (c.metro && !c.bus) return 1;
+        if (c.bus && !c.metro) return 2;
         return 0;
     }
 
@@ -897,17 +903,11 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
      * 还会污染接驳偏差与逐线因子。navSegModeKey 已把市域/城市轨道归成 SUBWAY，
      * 仍标 RAILWAY 的是国家铁路。 */
     function navPlanUsable(plan, wantMode) {
-        var metro = false, bus = false, other = false;
-        (plan.segments || []).forEach(function (sg) {
-            var key = navSegModeKey(sg);
-            if (key === 'SUBWAY') metro = true;
-            else if (key === 'BUS') bus = true;
-            else if (key === 'TAXI' || key === 'RAILWAY') other = true;
-        });
-        if (other) return false;
-        if (wantMode === 'SUBWAY') return metro && !bus;
-        if (wantMode === 'BUS') return bus && !metro;
-        return metro || bus;
+        var c = planComposition(plan);
+        if (c.other) return false;
+        if (wantMode === 'SUBWAY') return c.metro && !c.bus;
+        if (wantMode === 'BUS') return c.bus && !c.metro;
+        return c.metro || c.bus;
     }
 
     /* 乘车段的交通工具类型；拿不到线路名时返回空串（无法判断，不登记锚点） */
@@ -1572,6 +1572,27 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
      * 不能靠单线因子覆盖，另给一层总额上限。方案内锚点已证明超时、模型却说在圈内的站
      * 再单独补一小批——不查就会原样漏进圈。圈内的站只有「圈边内侧」池会补（每线最靠边的
      * 一个），目的是修正模型偏快导致的误收，不是找遗漏。 */
+    /* 按线路分组后每组取最接近边界的一个站，再按 gap 全局排序。
+     * 换乘枢纽、未校准线路、圈边内侧三个池子口径相同，只有名额和后续诊断不同。 */
+    function perLineNearest(groups) {
+        var out = [];
+        Object.keys(groups).forEach(function (v) {
+            var arr = groups[v].sort(function (a, b) { return a.gap - b.gap; });
+            if (arr.length) out.push(arr[0]);
+        });
+        out.sort(function (a, b) { return a.gap - b.gap; });
+        return out;
+    }
+    /* 按 gap 升序占用名额：跳过已选站并登记 seen。midDoubt/uncal/edge 三处共用。 */
+    function takeCapped(cands, cap, seen) {
+        var picked = [];
+        for (var i = 0; i < cands.length && picked.length < cap; i++) {
+            if (seen[cands[i].key]) continue;
+            seen[cands[i].key] = 1;
+            picked.push(cands[i]);
+        }
+        return picked;
+    }
     function nearMissCandidates() {
         var margin = Math.max(8 * 60, Math.round(targetSec * 0.2));
         var anchors = {};
@@ -1640,58 +1661,30 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             }
             for (var i = 0; i < arr.length && i < TP_NAV_REFINE_PER_LINE; i++) out.push(arr[i]);
         });
-        var hubOut = [];
-        Object.keys(hubGroups).forEach(function (v) {
-            var arr = hubGroups[v].sort(function (a, b) { return a.gap - b.gap; });
-            if (arr.length) hubOut.push(arr[0]);
-        });
-        hubOut.sort(function (a, b) { return a.gap - b.gap; });
+        var hubOut = perLineNearest(hubGroups);
         navHubRefined = Math.min(hubOut.length, TP_NAV_REFINE_HUB_MAX);
         out = out.concat(hubOut.slice(0, TP_NAV_REFINE_HUB_MAX));
         var seen = {};
         out.forEach(function (x) { seen[x.key] = 1; });
         midDoubt.sort(function (a, b) { return a.gap - b.gap; });
-        var midPicked = [];
-        for (var j = 0; j < midDoubt.length && midPicked.length < TP_NAV_MID_REFINE_MAX; j++) {
-            if (seen[midDoubt[j].key]) continue;
-            seen[midDoubt[j].key] = 1;
-            midPicked.push(midDoubt[j]);
-        }
+        var midPicked = takeCapped(midDoubt, TP_NAV_MID_REFINE_MAX, seen);
         navMidRefined = midPicked.length;
         out = out.concat(midPicked);
         /* 三不管站：按未校准线路分组，每组取最接近边界的一个，总量另限 */
-        var uncalOut = [];
-        Object.keys(uncalGroups).forEach(function (v) {
-            var arr = uncalGroups[v].sort(function (a, b) { return a.gap - b.gap; });
-            if (arr.length) uncalOut.push(arr[0]);
-        });
-        uncalOut.sort(function (a, b) { return a.gap - b.gap; });
-        var uncalPicked = [];
-        for (var m = 0; m < uncalOut.length && uncalPicked.length < TP_NAV_UNCAL_REFINE_MAX; m++) {
-            if (seen[uncalOut[m].key]) continue;
-            seen[uncalOut[m].key] = 1;
-            uncalPicked.push(uncalOut[m]);
-        }
+        var uncalOut = perLineNearest(uncalGroups);
+        var uncalPicked = takeCapped(uncalOut, TP_NAV_UNCAL_REFINE_MAX, seen);
         navUncalRefined = uncalPicked.length;
         out = out.concat(uncalPicked);
         /* 圈边内侧：每条线最接近边界的那个已校准站。已有同线导航/方案内锚点的站
          * 在上一轮就设了 navSec/navMid，不会进池；这里只补「模型说在内、其实没人核过」的边。 */
-        var edgeOut = [];
-        Object.keys(edgeGroups).forEach(function (v) {
-            var arr = edgeGroups[v].sort(function (a, b) { return a.gap - b.gap; });
-            if (arr.length) edgeOut.push(arr[0]);
-        });
-        edgeOut.sort(function (a, b) { return a.gap - b.gap; });
-        var edgePicked = [];
-        for (var e = 0; e < edgeOut.length && edgePicked.length < TP_NAV_EDGE_AUDIT_MAX; e++) {
-            if (seen[edgeOut[e].key]) continue;
-            seen[edgeOut[e].key] = 1;
-            edgePicked.push(edgeOut[e]);
+        var edgeOut = perLineNearest(edgeGroups);
+        var edgePicked = takeCapped(edgeOut, TP_NAV_EDGE_AUDIT_MAX, seen);
+        edgePicked.forEach(function (x) {
             if (navEdgeNames.length < 20) {
-                navEdgeNames.push(nodes[edgeOut[e].key].name + '/' +
-                    Math.round(nodes[edgeOut[e].key].best / 60) + '/' + (nodes[edgeOut[e].key].via || '-'));
+                navEdgeNames.push(nodes[x.key].name + '/' +
+                    Math.round(nodes[x.key].best / 60) + '/' + (nodes[x.key].via || '-'));
             }
-        }
+        });
         navEdgeAudited = edgePicked.length;
         out = out.concat(edgePicked);
         navRefineGroups = Object.keys(groups).length + Object.keys(hubGroups).length;
