@@ -9,9 +9,9 @@
 
 ## 代码约定
 
-- 单文件页面：HTML + 内联 CSS/JS，除高德 JS API 外**零第三方依赖**，不要引入框架/构建工具。
+- 页面结构：`index.html` 只保留 HTML 与脚本引用，样式在 `styles.css`，逻辑在 `js/`（`core` → `transit-model` → `transit-ring` → `app-map` → `circles` → `pois` → `stations` → `commute` → `export` → `boot`）。全部为经典脚本、按序加载并共享全局作用域，**不要改成 ES module，也不要调整加载顺序**；`metro.html` 仍为单文件。除高德 JS API 外**零第三方依赖**，不要引入框架/构建工具。
   例外（仅 CDN script、无构建）：polygon-clipping（交差集几何裁剪）、lz-string（等时圈几何压缩缓存 `house_tool_circle_geom`、实时线网缓存 `house_tool_transit_line_cache`，均按签名 LRU/TTL，配额超限只 toast）。
-- JS 用 `var` + `function` 风格，与 `index.html` 一致；UI 文案为中文。
+- JS 用 `var` + `function` 风格，与 `js/` 现有模块一致；UI 文案为中文。
 - 密钥加载逻辑（localStorage → `config.yaml` → 弹窗兜底）在两个页面间保持一致的写法；密钥**不在页面展示**——无常驻设置面板、不回显，入口只有无密钥/失效时的弹窗与页脚「重新配置密钥」链接。`metro.html` 无密钥时可跳过弹窗纯数据浏览（地图区显示占位层，排行榜/单站列表可用），有密钥才初始化高德地图。
 - 近似圈配速是开发者配置：`config.yaml` 的 `walk_speed`/`ride_speed`（页面无输入框），方案包仍携带速度以保证几何缓存签名命中；Mapbox Token 同样只能写在 `config.yaml`。下车后步行半径上限：默认值来自 `config.yaml` 的 `station_walk_max_m`（米，默认 900），但**用户可在公交/地铁数据源行输入 `#stationWalkMax` 修改**，用户值存 localStorage（`house_tool_station_walk_max`）并优先于 config；硬上限 `TP_STATION_RADIUS_HARD_MAX=2000`，`clampStationRadius` 按 `[下限 120, 硬上限]` 钳制。该值已进入 precise 圈几何签名，改后新建/刷新圈自动失效旧几何、已有存档圈按保存签名不重算；网页改动只提示「新建/刷新生效」，不自动重算已有圈。
 - 公交/地铁圈有两种数据源，由 `#transitDataMode` 选择并写进圈的 `dataMode`（`legacy`/`precise`，参与 `circleSig`）。**时长上限按数据源区分**：`precise` 逐站推算没有高德到达圈的 API 限制，与步行/骑行同为 1-120 分钟；`legacy`（高德到达圈）与 Mapbox 仍为 1-60 分钟。`addCircleFrom` 的校验、`onRetimeSelected` 批量改时长、快捷时长 chips 以及切换数据源时的钳制都按此口径。

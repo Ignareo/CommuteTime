@@ -67,7 +67,7 @@ map_zoom: 12
 
 ## 技术栈与约束
 
-- 单文件页面：HTML + 内联 CSS/JS；JS 用 `var` + `function` 风格；UI 文案为中文。
+- 页面结构：`index.html`（HTML）+ `styles.css` + `js/*.js`；经典脚本按 `core` → `transit-model` → `transit-ring` → `app-map` → `circles` → `pois` → `stations` → `commute` → `export` → `boot` 顺序加载、共享全局作用域；JS 用 `var` + `function` 风格；UI 文案为中文。
 - 两个页面共享同一套密钥加载、`#toast`、`#progBar`、配色与深链接写法，改动时注意两侧一致。
 - 例外依赖（仅 CDN script，无构建）：
   - 高德地图 JS API 2.0；
