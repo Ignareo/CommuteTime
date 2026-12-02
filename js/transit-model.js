@@ -113,6 +113,11 @@ function tpStripTailParens(name) {
     }
     return t;
 }
+/* 线路判定统一用「剥掉方向后缀的名字 + 高德类型」做关键词匹配：
+ * tpRailName 与 tpSpeedClass 原先各拼一次，漏剥会让方向后缀里的站名参与判定。 */
+function tpLineLabel(name, type) {
+    return tpStripTailParens(name) + String(type || '');
+}
 var TP_SPECIAL_CITY = {};                       // 城市 → [{n: 规范名, q: 查询名, a: 别名, ks: 归一键}]
 var TP_EXTRA_LINES_KEY = 'house_tool_extra_lines';
 var TP_EXTRA_LINES = loadJson(TP_EXTRA_LINES_KEY, []);
@@ -653,26 +658,25 @@ function tpRailName(name, type) {
     if (tpBusType(type) || tpBusName(name)) return false;
     var nm = tpStripTailParens(name);
     return /地铁|轨道|轻轨|单轨|有轨电车|导轨式|磁浮|磁悬浮|浦江线|胶轮|APM|云巴|空轨/i
-        .test(nm + String(type || '')) || tpRegionalName(nm, type);
+        .test(tpLineLabel(name, type)) || tpRegionalName(nm, type);
 }
 /* 速度制式比建图方式更细：磁浮、市域铁路与轻轨都按轨道建图，但旅速范围完全不同。
  * 线路名与 type 一起看：高德实际会返回「磁浮线 / 磁悬浮列车线路」，
  * 也有城市把磁浮命名为「机场线」，只看名字会漏掉。 */
 function tpSpeedClass(mode, name, type) {
+    // 类型/名字已判定是公交时，即使名字里带「地铁X号线」也按公交速度
+    var label = tpLineLabel(name, type);
     /* 轮渡按公交站建图（高德类型也写轮渡/摆渡），但班次与航速与公交完全不同：
      * 必须在 tpBusType 的「轮渡/摆渡 → BUS」之前识别出来。 */
-    if (/轮渡|渡船|水上巴士|客轮/.test(tpStripTailParens(name) + String(type || ''))) return 'FERRY';
-    // 类型/名字已判定是公交时，即使名字里带「地铁X号线」也按公交速度
-    var busLabel = tpStripTailParens(name) + String(type || '');
+    if (/轮渡|渡船|水上巴士|客轮/.test(label)) return 'FERRY';
     // 机场大巴/高速专线/城际/BRT 运行速度可达 50~70km/h；普通公交仍按 BUS 的
     // 45 上限，避免一条误标的高快样本把整条市区线拉快。只认强信号，不把普通
     // 「XX快线」都当高速线（部分城市用它命名站站停线路）。
     if ((mode === 'BUS' || tpBusType(type) || tpBusName(name)) &&
-        /机场大巴|机场巴士|机场专线|机场快线|空港快线|高速|城际|BRT|快速公交/i.test(busLabel)) {
+        /机场大巴|机场巴士|机场专线|机场快线|空港快线|高速|城际|BRT|快速公交/i.test(label)) {
         return 'EXPRESSBUS';
     }
     if (tpBusType(type) || tpBusName(name)) return 'BUS';
-    var label = tpStripTailParens(name) + String(type || '');
     if (/磁浮|磁悬浮/.test(label)) return 'MAGLEV';
     // 浦江线/APM 胶轮捷运、云巴/空轨旅速约 25~30km/h，与轻轨同档，不能套普通地铁 25~120
     if (/浦江线|胶轮|APM|有轨电车|轻轨|单轨|导轨式|云巴|空轨/i.test(label)) return 'LIGHTRAIL';
@@ -722,18 +726,15 @@ function tpWeightedMedian(vals, weights) {
     }
     return pairs[pairs.length - 1][0];
 }
-/* 每站罚时（秒/站间区间）：停站 + 加减速损失。运行速度按线学，罚时按制式取常数——
- * 逐线 3 参数回归在 4~8 个样本上不可辨识，硬拟合会把单个异常站放大成整条线的偏差。 */
-function tpSpeedHopSec(cls) {
+/* 制式字段统一取值：缺失制式退回普通地铁，非数值退回 0。
+ * hop 是每站罚时（停站+加减速，逐线 3 参数回归在薄样本上不可辨识，按制式取常数）；
+ * dwell 是其中属于停站的部分，拟合截距要加回它才是候车。 */
+function tpSpeedSpecField(cls, field) {
     var spec = TP_SPEED_SPEC[cls] || TP_SPEED_SPEC.SUBWAY;
-    return Number(spec.hop) || 0;
+    return Number(spec[field]) || 0;
 }
-/* 每站罚时里属于「停站」的部分：拟合的截距是 W−dwell（终点站停站不计入乘车），
- * 候车要把它加回来，建图时每趟车减一次。 */
-function tpSpeedDwellSec(cls) {
-    var spec = TP_SPEED_SPEC[cls] || TP_SPEED_SPEC.SUBWAY;
-    return Number(spec.dwell) || 0;
-}
+function tpSpeedHopSec(cls) { return tpSpeedSpecField(cls, 'hop'); }
+function tpSpeedDwellSec(cls) { return tpSpeedSpecField(cls, 'dwell'); }
 /* 把导航样本的原始乘车秒换算成「纯运行秒」：t' = t − 每站罚时 × 区间数。
  * 之后 Theil-Sen 的斜率就是运行速度的倒数，截距才是候车。 */
 function tpSpeedAdjSamples(samples, hopSec) {
@@ -813,6 +814,16 @@ function tpSpeedWaitFor(samples, fit, bucket, spec) {
 /* 从一条速度表记录算出可用信息。速度表与城市级先验共用，避免两套拟合逻辑漂移。
  * 样本先扣掉每站罚时再回归，所以 speed 是运行速度；截距是 W−dwell，
  * tpSpeedWaitFor 会加回 dwell，返回的 wait 是纯候车。 */
+/* 公交只认当前出发时段的样本：按桶同步过滤原始样本与扣罚时后的样本，保持下标对齐。
+ * 非公交或没指定桶时原样返回；过滤后为空由调用方按各自口径回退（null / 0）。 */
+function tpBucketSamples(samples, adj, cls, bucket) {
+    if (!tpBusLike(cls) || !bucket) return { samples: samples, adj: adj, empty: false };
+    var s = [], a = [];
+    for (var i = 0; i < samples.length; i++) {
+        if (samples[i][2] === bucket) { s.push(samples[i]); a.push(adj[i]); }
+    }
+    return { samples: s, adj: a, empty: !s.length };
+}
 function tpSpeedInfoFromEntry(e, cls, bucket, waitPrior) {
     if (!e || e.v !== TP_SPEED_VER || !Array.isArray(e.s) || !e.s.length) return null;
     if (Date.now() - (e.ts || 0) > TP_SPEED_CACHE_TTL) return null;
@@ -826,16 +837,9 @@ function tpSpeedInfoFromEntry(e, cls, bucket, waitPrior) {
      * 整圈公交范围被画大。同桶薄样本走下面的保守估速（只扣 waitMin），宁可偏慢。
      * 当前时段一条样本都没有时直接返回 null：改用同桶城市先验/制式先验，
      * 不再拿另一时段的实测速度冒充本时段（早高峰套平峰速度正是最典型的偏快来源）。 */
-    var estSamples = samples, estAdj = adj;
-    if (tpBusLike(cls) && bucket) {
-        var localSamples = [], localAdj = [];
-        for (var l = 0; l < samples.length; l++) {
-            if (samples[l][2] === bucket) { localSamples.push(samples[l]); localAdj.push(adj[l]); }
-        }
-        if (!localSamples.length) return null;
-        estSamples = localSamples;
-        estAdj = localAdj;
-    }
+    var useBucket = tpBucketSamples(samples, adj, cls, bucket);
+    if (useBucket.empty) return null;
+    var estSamples = useBucket.samples, estAdj = useBucket.adj;
     var fit = tpSpeedFit(estAdj);
     /* 薄样本只有 1~3 条时无法同时估 v 与 W，只能扣一个先验候车。用同城同制式
      * 已拟合线路的候车中位数（零请求）比全局常数更贴近本地发车间隔。 */
@@ -877,15 +881,9 @@ function tpEntryFitWait(e, cls, bucket) {
     var spec = TP_SPEED_SPEC[cls] || TP_SPEED_SPEC.SUBWAY;
     var adj = tpSpeedAdjSamples(e.s, tpSpeedHopSec(cls));
     // 与速度估计同一口径：公交只看同桶样本；当前时段没有样本时不贡献城市候车先验
-    var useAdj = adj;
-    if (tpBusLike(cls) && bucket) {
-        var localAdj = [];
-        for (var b = 0; b < e.s.length; b++) {
-            if (e.s[b][2] === bucket) localAdj.push(adj[b]);
-        }
-        if (!localAdj.length) return 0;
-        useAdj = localAdj;
-    }
+    var useBucket = tpBucketSamples(e.s, adj, cls, bucket);
+    if (useBucket.empty) return 0;
+    var useAdj = useBucket.adj;
     var fit = tpSpeedFit(useAdj);
     if (!fit) return 0;
     var wi = tpSpeedWaitFor(useAdj, fit, bucket, spec);
