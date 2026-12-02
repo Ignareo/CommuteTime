@@ -262,25 +262,23 @@ function splitStationLines(addr) {
 
 /* children=1 时地铁出入口会挂在父站下面，线路名可能只写在子 POI 的 address 上。
  * 父站与子站都要读，否则父站会被当成「没有线路」再花一次周边搜索。 */
+/* 父站与 children 都要按同一深度优先顺序遍历：线路名在建标记可能只写在子 POI 上。 */
+function walkPoiTree(p, visit) {
+    if (!p) return;
+    visit(p);
+    if (Array.isArray(p.children)) p.children.forEach(function (c) { walkPoiTree(c, visit); });
+}
 function poiLineNames(p) {
     var out = [];
-    function take(x) {
-        if (!x) return;
+    walkPoiTree(p, function (x) {
         splitStationLines(x.address).forEach(function (ln) { out.push(ln); });
-        if (Array.isArray(x.children)) x.children.forEach(take);
-    }
-    take(p);
+    });
     return out;
 }
 /* 在建/规划标记也可能写在子 POI 上，判断时不能只看父站 address */
 function poiAddressText(p) {
     var parts = [];
-    function take(x) {
-        if (!x) return;
-        if (x.address) parts.push(String(x.address));
-        if (Array.isArray(x.children)) x.children.forEach(take);
-    }
-    take(p);
+    walkPoiTree(p, function (x) { if (x.address) parts.push(String(x.address)); });
     return parts.join(';');
 }
 /* 类型码 1505xx 都是地铁站/出入口；只看 type 文本会漏掉「出入口」这类没有「地铁」字样的 POI */
@@ -289,28 +287,22 @@ function poiKind(p) {
     return (tc.indexOf('1505') === 0 || String((p && p.type) || '').indexOf('地铁') >= 0) ? 'metro' : 'bus';
 }
 
-function stationGroupKey(kind, rawName) {
-    var n = String(rawName || '').replace(/\s+/g, '');
-    if (kind === 'metro') {
-        n = n.replace(/[（(]地铁站[)）]/g, '');
-        n = n.replace(/地铁站.*$/, '');
+/* 分组键与显示名共用同一套站名归一：分组键额外去掉全部空白，显示名只 trim。
+ * 出入口/方向后缀必须在两处同步剥掉，否则同名站会被拆成两组。 */
+function normStationName(kind, rawName, compact) {
+    var n = compact ? String(rawName || '').replace(/\s+/g, '') : String(rawName || '').trim();
+    if (kind !== 'metro') return n.replace(/[（(]公交站[)）]/g, '');
+    return n.replace(/[（(]地铁站[)）]/g, '')
+        .replace(/地铁站.*$/, '')
         // children 不可用或返回平铺结果时，把「人民广场1号口/出入口」并回「人民广场」
-        n = n.replace(/(\d+号口|出入口).*$/, '');
-    } else {
-        n = n.replace(/[（(]公交站[)）]/g, '');
-    }
-    return kind + '|' + n;
+        .replace(/(\d+号口|出入口).*$/, '');
+}
+function stationGroupKey(kind, rawName) {
+    return kind + '|' + normStationName(kind, rawName, true);
 }
 
 function stationDisplayName(kind, rawName) {
-    var n = String(rawName || '').trim();
-    if (kind === 'metro') {
-        n = n.replace(/[（(]地铁站[)）]/g, '');
-        n = n.replace(/地铁站.*$/, '');
-        n = n.replace(/(\d+号口|出入口).*$/, '');
-        return n;
-    }
-    return n.replace(/[（(]公交站[)）]/g, '');
+    return normStationName(kind, rawName, false);
 }
 
 function groupStationPois(pois, kind) {
