@@ -961,9 +961,61 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     /* 把方案里每个乘车段的下车站登记成「免费锚点」：段用时（秒）累加即该站的门到门
      * 上界。Transfer 一次返回多段，换乘站因此无需额外请求就能拿到一个真实到达时刻；
      * 上车站与下一段的上车站重复，只取下车站。同名站可能不止一个（公交站常见），
-     * 优先用下车站坐标就近匹配，坐标缺失时只接受名字唯一的站——宁可漏登，不可错登。 */
+     * 优先用下车站坐标就近匹配，坐标缺失时只接受名字唯一的站——宁可漏登，不可错登。
+     * 途经站也按段内位置摊销出到站时刻：高德方案已经给出整条乘车段的站序，只登记
+     * 下车站会让「快到终点才被锚定」的中间站漏在圈外（实测去申迪东路购物村走 51 路
+     * 经过生态园路站，旧逻辑只锚定购物村，生态园路只有模型估值 60 分钟被挡在圈外）。
+     * 有坐标时按累计距离占比，坐标缺失时按站数均分；不增加任何请求。 */
     function navPlanStops(plan, targetKey) {
         var t = 0, broken = false, targetMid = Infinity;
+        function stopLoc(stop) {
+            var loc = stop && stop.location, lng, lat;
+            if (Array.isArray(loc)) { lng = parseFloat(loc[0]); lat = parseFloat(loc[1]); }
+            else if (loc && typeof loc === 'object') { lng = parseFloat(loc.lng); lat = parseFloat(loc.lat); }
+            return (isFinite(lng) && isFinite(lat)) ? [lng, lat] : null;
+        }
+        function nodeOfStop(stop, mode) {
+            if (!stop) return null;
+            var nm = stop.name || stop.stop_name;
+            if (!mode || !nm) return null;
+            var list = byName[stationGroupKey(mode, nm)] || [];
+            var n = null;
+            var p = stopLoc(stop);
+            if (p) {
+                var bd = Infinity;
+                list.forEach(function (kk) {
+                    var nn = nodes[kk];
+                    var d = tpDist([nn.lng, nn.lat], p);
+                    if (d < bd) { bd = d; n = nn; }
+                });
+                if (bd > 300) n = null;
+            } else if (list.length === 1) {
+                n = nodes[list[0]];
+            }
+            return (n && kindAllowed(n.kind)) ? n : null;
+        }
+        function put(n, sec) {
+            if (targetKey && n.key === targetKey && sec < targetMid) targetMid = sec;
+            if (!isFinite(n.navMid) || sec < n.navMid) {
+                n.navMid = sec;
+                pushDiag(navMidNames, n.name + '/' + Math.round(sec / 60), 30);
+            }
+        }
+        /* 途经站只在能改善现有锚点时登记：已经有直达复核（navSec）或更早的过路锚点
+         * 的站，不被后来的慢方案抬高——navArriveSec 优先取 navMid，无条件覆盖会
+         * 把一次好样本换成一次差样本；模型已经更快的站也不登记，避免途经时刻反过来
+         * 抬高 best（终点站方案是按终点最优的，不代表中间站的最快值）。 */
+        function putVia(n, sec) {
+            if (isFinite(n.navSec)) {
+                var cur = navArriveSec(n);
+                if (isFinite(cur) && sec >= cur) return;
+            } else if (isFinite(n.navMid)) {
+                if (sec >= n.navMid) return;
+            } else if (isFinite(n.best) && sec >= n.best) {
+                return;
+            }
+            put(n, sec);
+        }
         (plan.segments || []).forEach(function (sg) {
             if (broken) return;
             var segSec = Number(sg.transit_time || sg.time) || 0;
@@ -973,34 +1025,29 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 return;
             }
             if (sg.transit && sg.transit.off_station) {
-                var stop = sg.transit.off_station;
                 var mode = navSegMode(sg);
-                var nm = stop.name || stop.stop_name;
-                if (mode && nm) {
-                    var list = byName[stationGroupKey(mode, nm)] || [];
-                    var n = null;
-                    var loc = stop.location, lng, lat;
-                    if (Array.isArray(loc)) { lng = parseFloat(loc[0]); lat = parseFloat(loc[1]); }
-                    else if (loc && typeof loc === 'object') { lng = parseFloat(loc.lng); lat = parseFloat(loc.lat); }
-                    if (isFinite(lng) && isFinite(lat)) {
-                        var bd = Infinity;
-                        list.forEach(function (kk) {
-                            var nn = nodes[kk];
-                            var d = tpDist([nn.lng, nn.lat], [lng, lat]);
-                            if (d < bd) { bd = d; n = nn; }
-                        });
-                        if (bd > 300) n = null;
-                    } else if (list.length === 1) {
-                        n = nodes[list[0]];
-                    }
-                    if (n && kindAllowed(n.kind)) {
-                        var sec = t + segSec;
-                        if (targetKey && n.key === targetKey && sec < targetMid) targetMid = sec;
-                        if (!isFinite(n.navMid) || sec < n.navMid) {
-                            n.navMid = sec;
-                            pushDiag(navMidNames, n.name + '/' + Math.round(sec / 60), 30);
+                var off = sg.transit.off_station;
+                if (mode && off && (off.name || off.stop_name)) {
+                    var vias = sg.transit.via_stops || [];
+                    if (vias.length) {
+                        var chain = [sg.transit.on_station].concat(vias, [off]);
+                        var pts = chain.map(stopLoc);
+                        var allGeo = pts.every(function (p) { return !!p; });
+                        var cum = [0], total = 0, k;
+                        if (allGeo) {
+                            for (k = 1; k < pts.length; k++) {
+                                total += tpDist(pts[k - 1], pts[k]);
+                                cum.push(total);
+                            }
                         }
+                        vias.forEach(function (v, vi) {
+                            var frac = (allGeo && total > 0) ? cum[vi + 1] / total : (vi + 1) / (vias.length + 1);
+                            var nv = nodeOfStop(v, mode);
+                            if (nv) putVia(nv, t + segSec * frac);
+                        });
                     }
+                    var n = nodeOfStop(off, mode);
+                    if (n) put(n, t + segSec);
                 }
             }
             t += segSec;
@@ -1406,6 +1453,12 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             /* 模型估值超目标的站也要回放缓存：导航已证明可达时（模型偏悲观，或该线
              * 模型压根没接上），跳过它就等于让缓存锚点失效、圈被画小。回放零请求。 */
             if (!kindAllowed(n.kind) || n.navSec || !isFinite(n.best)) return;
+            /* 圈边站的缓存只存「到该站」的时刻，没有沿途站；直接回放会让中间站
+             * 永远拿不到锚点（实测去申迪东路购物村的缓存会跳过 51 路经过的生态园路站）。
+             * 这类站不回放，留给后面的线端补查重新问一次——只占个位数名额，
+             * 却能把整段途经站的到站时刻一次性补齐。 */
+            if (n.best >= targetSec * TP_NAV_EDGE_AUDIT_NEAR &&
+                n.best <= targetSec * TP_NAV_CACHE_RECHECK_MAX) return;
             takeNavHit(tpNavGet(tpNavKey(cityKey, origin, n, departTag)), n);
         });
     }
