@@ -457,6 +457,19 @@ var TP_BUS_AREA_MIN_M = 1800;                    // 起点附近的公交线路�
 // 就漏了（实测三湘海尚南侧 108 路离候选站约 1km）。公交站密度高、POI 自带线路名，
 // 放大到 1000m 用一次请求就能把整片站点的线路表一起吸收，比逐站补查更省。
 var TP_BUS_AREA_RADIUS = 1000;
+/* 地铁站名探测：公交站 POI 的 address 是高德侧唯一的线路入口，但同一站按方向拆成
+ * 多个 POI 时，区域检索吸收到的那个可能只列单向线路（实测浦星公路芦恒路图里 2 条、
+ * 实际 6 条，闵行12路因此整条线进不了网）。StationSearch 按站名一次返回同名站的
+ * 全部 buslines，不占 PlaceSearch 周边检索额度，也不受 areaTried 影响。
+ * 只探「单线、到达早、离起点远」的地铁站：单线站没有远端换乘补查（ln≥2）覆盖，
+ * 到达早才有剩余时间让新发现的公交线把圈延伸出去；起点 8km 内属于首轮公交检索与
+ * 地铁区域补查覆盖的内圈，线路表大多已经吸收过，探测收益低。 */
+var TP_MAX_METRO_PROBE = 10;                     // 站名探测次数上限（不占区域检索预算）
+var TP_METRO_PROBE_MIN_M = 8000;                 // 只探内圈之外的站
+var TP_METRO_PROBE_RADIUS = 600;                 // 只吸收站点 600m 内的同名公交站
+/* 每条探测最多加载 2 条新线：一个接驳站常挂 6~10 条线，全量加载会把后面的站挤出名额，
+ * 真正缺失的横向线（浦星公路芦恒路 buslines 的首条就是闵行12路）反而轮不到。 */
+var TP_MAX_PROBE_LINES = 2;
 // 下车后步行盘半径上限：默认 900m，可由 config.yaml 的 station_walk_max_m 调整，
 // 但不得超过硬上限（几何栅格/圈面积会随半径平方增长，过大既失真又拖慢 marching squares）
 var TP_STATION_RADIUS_HARD_MAX = 2000;
@@ -1371,6 +1384,32 @@ function tpStopCachePut(cityKey, kind, name, lng, lat, lines) {
     };
     tpTrimByTime(tpStopCache, TP_STOP_CACHE_MAX, 't', 100);
     saveJson(TP_STOP_CACHE_KEY, tpStopCache);
+}
+
+/* 地铁站名探测缓存：{城市|站名: {t, lng, lat, stops:[[站名,lng,lat,[线路]],…]}}。
+ * 命中时只把站点并回线网，不再发 StationSearch；坐标校验避免外区同名站串用。 */
+var TP_PROBE_CACHE_KEY = 'house_tool_transit_probe_cache';
+var TP_PROBE_CACHE_MAX = 400;
+var TP_PROBE_CACHE_TTL = 30 * 24 * 3600 * 1000;
+var tpProbeCache = loadJson(TP_PROBE_CACHE_KEY, {});
+if (!tpProbeCache || typeof tpProbeCache !== 'object') tpProbeCache = {};
+
+function tpProbeCacheKey(cityKey, name) {
+    return String(cityKey || '') + '|' + tpNoSpace(name);
+}
+function tpProbeCacheGet(cityKey, name, lng, lat) {
+    var e = tpProbeCache[tpProbeCacheKey(cityKey, name)];
+    if (!e || !e.stops || Date.now() - (e.t || 0) > TP_PROBE_CACHE_TTL) return null;
+    if (isFinite(e.lng) && isFinite(e.lat) && tpDist([e.lng, e.lat], [lng, lat]) > 1000) return null;
+    return e.stops;
+}
+function tpProbeCachePut(cityKey, name, lng, lat, stops) {
+    if (!cityKey || !stops || !stops.length) return;
+    tpProbeCache[tpProbeCacheKey(cityKey, name)] = {
+        t: Date.now(), lng: lng, lat: lat, stops: stops.slice(0, 40)
+    };
+    tpTrimByTime(tpProbeCache, TP_PROBE_CACHE_MAX, 't', 50);
+    saveJson(TP_PROBE_CACHE_KEY, tpProbeCache);
 }
 
 /* ---------- 几何：可达站步行盘栅格化后 marching squares 合并 ----------

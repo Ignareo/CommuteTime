@@ -151,7 +151,8 @@ function loadAMap() {
     _s.onload = function () {
         AMap.plugin([
             'AMap.ArrivalRange', 'AMap.PlaceSearch', 'AMap.AutoComplete',
-            'AMap.Transfer', 'AMap.Walking', 'AMap.Riding', 'AMap.Geocoder', 'AMap.LineSearch'
+            'AMap.Transfer', 'AMap.Walking', 'AMap.Riding', 'AMap.Geocoder', 'AMap.LineSearch',
+            'AMap.StationSearch'
         ], initApp);
     };
     _s.onerror = function () { toast('高德 JSAPI 加载失败，请检查 Key 与安全密钥', 5000); };
