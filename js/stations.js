@@ -243,11 +243,15 @@ function tpFilterLineVariants(cityKey, q, variants, gap, fresh) {
         // 弱证据：盲查的新响应完全没有首末班时间（在建线路通常如此）。
         // 高德 start_time/end_time 的格式是 "0600"（也兼容 "06:00"）。
         // 只对新响应生效；旧缓存没有这些字段，不能据此误杀真实线路。
+        // 有 status 时以 status 为准：实测运营线路也常返回空数组（厦门 2/3 号线、
+        // 上海 1/2 号线 stime/etime 都是 []），此时 status='1' 已足以证明在运营，
+        // 再按时间缺失拒掉会让整条线漏出线网（厦门北站的 2/3 号线就是这样被误杀）；
+        // 在建线 status='3'（上海 20/21/23 号线实测），会先被上面的强证据拦掉。
         var stime = String((it && (it.stime || it.start_time)) || '').trim();
         var etime = String((it && (it.etime || it.end_time)) || '').trim();
         var hasTime = /^\d{1,2}:\d{2}/.test(stime) || /^\d{3,4}$/.test(stime) ||
             /^\d{1,2}:\d{2}/.test(etime) || /^\d{3,4}$/.test(etime);
-        if (gap && fresh && !hasTime) {
+        if (gap && fresh && !st && !hasTime) {
             tpUcMark('weak', cityKey, nm); rejected.push(nm); return;
         }
         out.push(it);
