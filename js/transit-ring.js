@@ -143,6 +143,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 refineSkipped: navRefineSkipped, refineLineSkipped: navRefineLineSkipped,
                 hubRefined: navHubRefined, midRefined: navMidRefined, uncalRefined: navUncalRefined,
                 edgeAudited: navEdgeAudited, edgeNames: navEdgeNames,
+                boundaryNames: navBoundaryNames,
                 farSkipped: navFarSkipped,
                 nosolHits: navNoSolHits, nosolWrites: navNoSolWrites,
                 rejectedKind: navRejectedKind,
@@ -862,6 +863,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     var navPruned = 0, navCal = 0, navRefineGroups = 0, navRefineSkipped = 0, navFarSkipped = 0;
     var navRefineLineSkipped = 0, navHubRefined = 0, navMidRefined = 0, navUncalRefined = 0;
     var navEdgeAudited = 0, navEdgeNames = [];
+    // 几何落定前的线端补查（最多两轮）：名字只用于 __tpDebug 核对到底补了哪条线
+    var navBoundaryRounds = 0, navBoundaryNames = [];
     var navMidAnchors = 0, navMidRaised = 0, navCalNames = [], navCalSkip = [], navMidNames = [];
     // 速度回填：导航学到的逐线速度在本轮重建线路后，需要一次不带锚点/缩放的预跑，
     // 否则旧 navBias/lineScales（按旧速度反推）会和新速度叠加成双重修正
@@ -1714,6 +1717,40 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         return picked;
     }
 
+    /* 圈边线端补查：每条线离目标最近的那个站决定这条走廊的边界，它的步行盘半径
+     * 直接由「目标 − 到站时刻」决定。剩余时间只有几分钟时，模型差 3 分钟就是 2~4 倍
+     * 的面积差：实测 60 分钟圈里同一个站真实 54 分钟，拿到锚点时半径 362m，只有模型
+     * 估值（57~59 分钟）时 169m / 120m——两个起点因此画出明显不同的汇臻路片区。
+     * 近失/圈边内侧候选按估值挑，预算一紧或估值一抖就整条线漏掉；这里按线路
+     * 分组各补一个，地铁优先（走廊骨架，误差会整段传播），最多两轮，避免来回震荡。
+     * 方案内已有 navMid 的站是真实到站时刻，不重复查。 */
+    function boundaryAuditCandidates(insideOnly) {
+        var per = {};
+        Object.keys(nodes).forEach(function (k) {
+            var n = nodes[k];
+            if (!pendingNode(n) || isFinite(n.navMid) || !n.via) return;
+            var arr = arrivalOf(n);
+            /* 只补圈边：离目标还差 15% 以上的站，步行盘早已顶到 stationRadius 上限，
+             * 再准也改不了边界，查了只是白花配额（与圈边内侧补查同一口径）。
+             * 上限取软地平线：模型 61 分钟、真实 54 分钟的线端也得能翻进圈。 */
+            if (!isFinite(arr) || arr > horizonSec || arr < targetSec * TP_NAV_EDGE_AUDIT_NEAR) return;
+            if (insideOnly && arr > targetSec) return;
+            /* 按「线路 + 站类」分组：公交站 address 里也会写上地铁线名（三鲁公路沿线的
+             * 公交站就写着浦江线），混在一起会挑到公交站，真正的地铁线端（东城一路）
+             * 反而轮不到。每组取离目标最近的一个：圈外那一侧也可能是真实可达的线端，
+             * 只收圈内会让「模型说 61、实际 54」的终到站永远拿不到锚点。 */
+            var q = n.via + '|' + n.kind;
+            var gap = Math.abs(arr - targetSec);
+            var cur = per[q];
+            if (!cur || gap < cur.gap) {
+                per[q] = { key: k, sec: arr, gap: gap, metro: n.kind === 'metro' ? 1 : 0 };
+            }
+        });
+        var out = Object.keys(per).map(function (q) { return per[q]; });
+        out.sort(function (a, b) { return (b.metro - a.metro) || (a.gap - b.gap); });
+        return out.slice(0, TP_NAV_BOUNDARY_AUDIT_MAX);
+    }
+
     function lineScalesDebug() {
         var out = {};
         Object.keys(lineScales).forEach(function (q) {
@@ -2439,6 +2476,28 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 navIdx = 0;
                 navPass = 3;
                 estMax = Math.max(estMax, calls + extraCands.length + 1);
+                pumpNav();
+                return;
+            }
+        }
+        /* 第二遍收敛后再补线端：前面所有采样都是按估值挑的，几何一旦按「目标 − 模型
+         * 到站」铺步行盘，边界就会被未复核的线端站定住。补完回到 afterNav 重新算系数
+         * 并再跑一遍松弛；系数一变线端会换站（浦江线实测：第一轮补的是 57 分钟的东城
+         * 一路，补完后汇臻路才从 61 降到 59 变成新线端），所以允许第二轮只补圈内线端，
+         * 两轮都只补没复核过的站，不会来回震荡。 */
+        if (navBoundaryRounds < 2) {
+            var ends = boundaryAuditCandidates(navBoundaryRounds > 0);
+            navBoundaryRounds++;
+            if (ends.length) {
+                ends.forEach(function (x) {
+                    navBoundaryNames.push(nodes[x.key].name + '/' +
+                        Math.round(x.sec / 60) + '/' + (nodes[x.key].via || '-'));
+                });
+                navCap += ends.length;
+                navQueue = ends;
+                navIdx = 0;
+                navPass = 3;
+                estMax = Math.max(estMax, calls + ends.length + 1);
                 pumpNav();
                 return;
             }
