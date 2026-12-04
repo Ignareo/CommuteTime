@@ -346,8 +346,7 @@ function walkTimeToStation(from, to, cb) {
             var sec = route && route.time != null ? route.time : null;
             if (sec != null) {
                 stationWalkCache[key] = sec;
-                var keys = Object.keys(stationWalkCache);
-                if (keys.length > 400) keys.slice(0, keys.length - 300).forEach(function (k) { delete stationWalkCache[k]; });
+                stationWalkCache = trimByInsertion(stationWalkCache, 400, 300);
                 saveJson(STATION_WALK_CACHE_KEY, stationWalkCache);
             }
             cb(sec);
@@ -494,20 +493,10 @@ function drawStationResult(result) {
             bubble: false
         });
         poly.setMap(map);
-        poly.on('mouseover', function (e) {
-            setHoveredStationLine(line);
-            mapTipShow((line.kind === 'metro' ? '地铁 ' : '') + line.name, e);
-        });
-        poly.on('mousemove', function (e) { mapTipMove(e); });
-        poly.on('mouseout', function () {
-            setHoveredStationLine(null);
-            mapTipHide();
-        });
-        poly.on('click', function (e) {
-            mapTipHide();
-            selectStationLine(line);
-            showStationLineInfo(line, e && e.lnglat);
-        });
+        bindMapTip(poly, (line.kind === 'metro' ? '地铁 ' : '') + line.name,
+            function () { setHoveredStationLine(line); },
+            function () { setHoveredStationLine(null); },
+            function (e) { selectStationLine(line); showStationLineInfo(line, e && e.lnglat); });
         line.polyline = poly;
         drawn++;
     });
@@ -521,10 +510,7 @@ function drawStationResult(result) {
             content: '<div class="st-dot' + (s.kind === 'metro' ? ' metro' : '') + '">' + (s.kind === 'metro' ? '🚇' : '🚌') + '</div>',
             offset: new AMap.Pixel(-11, -11)
         });
-        marker.on('mouseover', function (e) { mapTipShow(s.name, e); });
-        marker.on('mousemove', function (e) { mapTipMove(e); });
-        marker.on('mouseout', function () { mapTipHide(); });
-        marker.on('click', function () { mapTipHide(); showStationInfo(s); });
+        bindMapTip(marker, s.name, null, null, function () { showStationInfo(s); });
         s.marker = marker;
     });
     buildLineStops(result);
@@ -575,10 +561,7 @@ function buildLineStops(result) {
             bubble: false
         });
         marker.setMap(map);
-        marker.on('mouseover', function (e) { mapTipShow(st.name, e); });
-        marker.on('mousemove', function (e) { mapTipMove(e); });
-        marker.on('mouseout', function () { mapTipHide(); });
-        marker.on('click', function () { mapTipHide(); showLineStopInfo(st); });
+        bindMapTip(marker, st.name, null, null, function () { showLineStopInfo(st); });
         st.marker = marker;
     });
 }
@@ -595,6 +578,24 @@ function mapTipPoint(e) {
         }
     }
     return null;
+}
+
+/* 覆盖物的悬浮提示三连绑定。enter/leave/click 钩子可选：折线用它联动线路高亮，
+ * 站点用它打开详情窗；事件注册顺序与原逐处写法一致。 */
+function bindMapTip(overlay, name, onEnter, onLeave, onClick) {
+    overlay.on('mouseover', function (e) {
+        if (onEnter) onEnter();
+        mapTipShow(name, e);
+    });
+    overlay.on('mousemove', function (e) { mapTipMove(e); });
+    overlay.on('mouseout', function () {
+        if (onLeave) onLeave();
+        mapTipHide();
+    });
+    overlay.on('click', function (e) {
+        mapTipHide();
+        if (onClick) onClick(e);
+    });
 }
 
 function mapTipShow(text, e) {

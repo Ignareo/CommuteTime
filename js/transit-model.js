@@ -73,9 +73,12 @@ var TP_AREA_COVER_PAD = 200;                     // 覆盖半径在实际最远�
 var TP_NAMED_LINES = { '上海': ['浦江线', '市域机场线'] };
 var TP_LINE_QUERY_ALIAS = { '市域机场线': '机场线', '机场联络线': '机场线' };
 
+/* 名称归一的公共前缀：假值→空串、去所有空白。保留 0 被当作空串的旧口径。 */
+function tpNoSpace(v) { return String(v || '').replace(/\s+/g, ''); }
+
 /* 城市名归一：站点 POI 的 cityname 会带「市/特别行政区/自治州」，线路表按简称建键 */
 function tpCityNorm(city) {
-    return String(city || '').replace(/\s+/g, '')
+    return tpNoSpace(city)
         .replace(/(特别行政区|自治州|地区|市|盟|自治县|县)$/, '');
 }
 /* 专名线路名归一：只用于「站点地址 / 线路表 / 输入框」互认，不参与速度键，所以
@@ -84,7 +87,7 @@ function tpCityNorm(city) {
  * S3(资阳)线 ↔ S3资阳线、有轨电车蓉2号线(支线) ↔ …支线。
  * 环线运营名带「内圈/外圈」（松江有轨电车2号线内圈），并回主线避免重复加载。 */
 function tpNameLoose(name) {
-    return String(name || '').replace(/\s+/g, '')
+    return tpNoSpace(name)
         .replace(/地铁|轨道交通/g, '')
         .replace(/[（(][^（）()]*(?:--|—|～|~|至)[^（）()]*[）)]/g, '')
         .replace(/[（(](?:一期|二期|三期|四期|五期|[^（）()]*段)[）)]/g, '')
@@ -128,14 +131,14 @@ var TP_SPECIAL_BUNDLE = null;
 
 function tpSpecialAdd(city, name, query, alias) {
     var c = tpCityNorm(city);
-    var n = String(name || '').replace(/\s+/g, '');
+    var n = tpNoSpace(name);
     if (!c || !n) return;
     var list = TP_SPECIAL_CITY[c] || (TP_SPECIAL_CITY[c] = []);
     var e = null;
     for (var i = 0; i < list.length; i++) { if (list[i].n === n) { e = list[i]; break; } }
     if (!e) { e = { n: n, q: '', a: '' }; list.push(e); }
-    if (query) e.q = String(query).replace(/\s+/g, '');
-    if (alias) e.a = String(alias).replace(/\s+/g, '');
+    if (query) e.q = tpNoSpace(query);
+    if (alias) e.a = tpNoSpace(alias);
     e.ks = [];
     [e.n, e.a, e.q].forEach(function (x) {
         var k = tpNameLoose(x);
@@ -212,7 +215,7 @@ function tpParseExtraLine(raw) {
     var explicit = false, query = '';
     var eq = s.indexOf('=');
     if (eq > 0) {
-        query = s.slice(eq + 1).replace(/\s+/g, '');
+        query = tpNoSpace(s.slice(eq + 1));
         s = s.slice(0, eq).trim();
         explicit = !!query;
     }
@@ -224,9 +227,9 @@ function tpParseExtraLine(raw) {
     var e = tpSpecialEntry(city, name);
     return {
         c: tpCityNorm(city),
-        n: e ? e.n : name.replace(/\s+/g, ''),
+        n: e ? e.n : tpNoSpace(name),
         q: explicit ? query : (e ? e.q : ''),
-        a: e ? e.a : name.replace(/\s+/g, ''),
+        a: e ? e.a : tpNoSpace(name),
         explicit: explicit
     };
 }
@@ -242,7 +245,7 @@ function tpAddExtraLine() {
         return;
     }
     TP_EXTRA_LINES = TP_EXTRA_LINES.filter(function (x) {
-        return !(x && tpCityNorm(x.c) === e.c && String(x.n || '').replace(/\s+/g, '') === e.n);
+        return !(x && tpCityNorm(x.c) === e.c && tpNoSpace(x.n) === e.n);
     });
     TP_EXTRA_LINES.push({ c: e.c, n: e.n, q: e.q, a: e.a });
     saveJson(TP_EXTRA_LINES_KEY, TP_EXTRA_LINES);
@@ -461,11 +464,14 @@ var TP_STATION_RADIUS_MAX = 900;
 var TP_STATION_RADIUS_MIN = 120;
 var TP_GRID_CELL = 100;
 var TP_GRID_MAX_CELLS = 300000;
+/* 米↔度的近似换算（经纬度以度为单位）：纬向每度约 110540m，经向还要乘 cos(纬度)。 */
+var TP_M_PER_LAT_DEG = 110540;
+function tpMetersPerLngDeg(lat) { return 111320 * Math.cos(lat * Math.PI / 180); }
 
 function tpDist(a, b) {
     var lat = (a[1] + b[1]) * Math.PI / 360;
     var dx = (a[0] - b[0]) * 111320 * Math.cos(lat);
-    var dy = (a[1] - b[1]) * 110540;
+    var dy = (a[1] - b[1]) * TP_M_PER_LAT_DEG;
     return Math.sqrt(dx * dx + dy * dy);
 }
 
@@ -618,7 +624,7 @@ function tpLineNorm(name, cityKey) {
         var se = tpSpecialEntry(cityKey, raw);
         if (se) return se.n;
     }
-    var nm = raw.replace(/\s+/g, '')
+    var nm = tpNoSpace(raw)
         .replace(/^(地铁|轨道交通)/, '')
         .replace(/^磁悬浮(?=线)/, '磁浮')
         /* 支线是独立运营的线路，不能和主线共用一份速度：括号里是「支线」时保留后缀。
@@ -889,6 +895,18 @@ function tpEntryFitWait(e, cls, bucket) {
     var wi = tpSpeedWaitFor(useAdj, fit, bucket, spec);
     return wi.learned ? wi.wait : 0;
 }
+/* 同城同制式先验的公共骨架：扫描速度表中该城市该制式的条目，收集 >0 的采样值，
+ * ≥3 条取中位数，否则 0。两个城市先验函数只差采样函数和缓存对象。 */
+function tpSpeedCacheMedian(cityKey, cls, sample) {
+    var pre = cityKey + '|' + cls + '|';
+    var vals = [];
+    Object.keys(tpSpeedCache).forEach(function (k) {
+        if (k.indexOf(pre) !== 0) return;
+        var v = sample(tpSpeedCache[k]);
+        if (v > 0) vals.push(v);
+    });
+    return vals.length >= 3 ? tpMedian(vals) : 0;
+}
 /* 城市级候车先验：同城同制式已有 ≥3 条线拟合出候车时取中位数；否则 0，退回制式常数。
  * 薄样本估运行速度时要扣掉候车，差 60 秒在 8km 样本上就是约 10% 的速度误差。 */
 var tpCityWaitCache = {};
@@ -896,14 +914,9 @@ function tpCityWaitPrior(cityKey, cls, bucket) {
     if (!cityKey) return 0;
     var ck = cityKey + '|' + cls + '|' + (bucket || '');
     if (tpCityWaitCache.hasOwnProperty(ck)) return tpCityWaitCache[ck];
-    var pre = cityKey + '|' + cls + '|';
-    var waits = [];
-    Object.keys(tpSpeedCache).forEach(function (k) {
-        if (k.indexOf(pre) !== 0) return;
-        var w = tpEntryFitWait(tpSpeedCache[k], cls, bucket);
-        if (w > 0) waits.push(w);
+    tpCityWaitCache[ck] = tpSpeedCacheMedian(cityKey, cls, function (e) {
+        return tpEntryFitWait(e, cls, bucket);
     });
-    tpCityWaitCache[ck] = waits.length >= 3 ? tpMedian(waits) : 0;
     return tpCityWaitCache[ck];
 }
 function tpLineSpeedInfo(cityKey, mode, name, bucket, type) {
@@ -925,15 +938,11 @@ function tpCitySpeedPrior(cityKey, cls, bucket) {
     var b = bucket || tpDepartBucket();
     var ck = cityKey + '|' + cls + '|' + b;
     if (tpCityPriorCache.hasOwnProperty(ck)) return tpCityPriorCache[ck];
-    var pre = cityKey + '|' + cls + '|';
-    var speeds = [];
     var wp = tpCityWaitPrior(cityKey, cls, b);
-    Object.keys(tpSpeedCache).forEach(function (k) {
-        if (k.indexOf(pre) !== 0) return;
-        var info = tpSpeedInfoFromEntry(tpSpeedCache[k], cls, b, wp);
-        if (info) speeds.push(info.speed);
+    tpCityPriorCache[ck] = tpSpeedCacheMedian(cityKey, cls, function (e) {
+        var info = tpSpeedInfoFromEntry(e, cls, b, wp);
+        return info ? info.speed : 0;
     });
-    tpCityPriorCache[ck] = speeds.length >= 3 ? tpMedian(speeds) : 0;
     return tpCityPriorCache[ck];
 }
 
@@ -976,14 +985,19 @@ function tpLearnLineSpeed(cityKey, mode, name, distM, sec, bucket, type, hops) {
     return true;
 }
 
+/* 按条目时间戳淘汰最旧的一批，超额时保留 max - headroom 条再回写。
+ * 速度表/导航/站点三个缓存口径相同，仅上限和预留空间不同。 */
+function tpTrimByTime(cache, max, timeField, headroom) {
+    var keys = Object.keys(cache);
+    if (keys.length <= max) return;
+    keys.sort(function (a, b) { return (cache[a][timeField] || 0) - (cache[b][timeField] || 0); });
+    keys.slice(0, keys.length - max + headroom).forEach(function (k) { delete cache[k]; });
+}
+
 function tpPersistSpeeds() {
     if (!tpSpeedDirty) return;
     tpSpeedDirty = false;
-    var keys = Object.keys(tpSpeedCache);
-    if (keys.length > TP_SPEED_CACHE_MAX) {
-        keys.sort(function (a, b) { return (tpSpeedCache[a].ts || 0) - (tpSpeedCache[b].ts || 0); });
-        keys.slice(0, keys.length - TP_SPEED_CACHE_MAX + 50).forEach(function (k) { delete tpSpeedCache[k]; });
-    }
+    tpTrimByTime(tpSpeedCache, TP_SPEED_CACHE_MAX, 'ts', 50);
     saveJson(TP_SPEED_CACHE_KEY, tpSpeedCache);
 }
 
@@ -1241,28 +1255,20 @@ function navNoSolLive(e, want) {
 }
 /* 条目能否回答本圈类型：地铁圈要 b[1]（全程轨道），公交圈要 b[2]（全程公交）；
  * 综合圈要「最快怎么走」，只有 LEAST_TIME 策略的条目覆盖了全部构成——公交圈的
- * NO_SUBWAY 响应根本不含轨道方案，拿它当最快会凭空把圈压小。 */
-function navHitSec(e, want) {
-    if (!e) return NaN;
-    if (navNoSolLive(e, want)) return NaN;
-    if (e.q === want && isFinite(e.s) && e.s > 0) return e.s;
+ * NO_SUBWAY 响应根本不含轨道方案，拿它当最快会凭空把圈压小。
+ * 一次扫描同时给出时间与方案构成（1 全程轨道 / 2 全程公交 / 0 混合），
+ * 供 navTrusted 判定；两者必须来自同一条 b 的最快方案。 */
+function navHit(e, want) {
+    if (!e || navNoSolLive(e, want)) return { sec: NaN, kind: 0 };
+    if (e.q === want && isFinite(e.s) && e.s > 0) return { sec: e.s, kind: e.mo | 0 };
     var b = Array.isArray(e.b) ? e.b : null;
-    if (!b) return NaN;
-    if (want === 'SUBWAY') return (isFinite(b[1]) && b[1] > 0) ? b[1] : NaN;
-    if (want === 'BUS') return (isFinite(b[2]) && b[2] > 0) ? b[2] : NaN;
-    if (e.pl !== 'LT') return NaN;
-    var best = Infinity;
-    b.forEach(function (v) { if (isFinite(v) && v > 0 && v < best) best = v; });
-    return isFinite(best) ? best : NaN;
-}
-/* 命中方案属于哪种构成（1 全程轨道 / 2 全程公交 / 0 混合），供 navTrusted 判定 */
-function navHitKind(e, want) {
-    if (e && e.q === want && isFinite(e.s) && e.s > 0) return e.mo | 0;
-    if (want === 'SUBWAY') return 1;
-    if (want === 'BUS') return 2;
-    var b = (e && e.b) || [], best = Infinity, kind = 0;
+    if (!b) return { sec: NaN, kind: 0 };
+    if (want === 'SUBWAY') return { sec: (isFinite(b[1]) && b[1] > 0) ? b[1] : NaN, kind: 1 };
+    if (want === 'BUS') return { sec: (isFinite(b[2]) && b[2] > 0) ? b[2] : NaN, kind: 2 };
+    if (e.pl !== 'LT') return { sec: NaN, kind: 0 };
+    var best = Infinity, kind = 0;
     b.forEach(function (v, i) { if (isFinite(v) && v > 0 && v < best) { best = v; kind = i; } });
-    return kind;
+    return { sec: isFinite(best) ? best : NaN, kind: kind };
 }
 /* mo 存本次采信方案的构成（1 全程轨道 / 2 全程公交 / 0 混合）；b = 各构成的最快门到门秒
  * （索引 0/1/2，缺失为 null），跨圈复用它；q = 写入时的圈类型，pl 为策略（LT/NS）。
@@ -1315,11 +1321,7 @@ function tpNavPut(key, sec, kind, extra) {
     else if (qNow && ok) delete nq[qNow];
     if (Object.keys(nq).length) e.nq = nq;
     tpNavCache[key] = e;
-    var keys = Object.keys(tpNavCache);
-    if (keys.length > TP_NAV_CACHE_MAX) {
-        keys.sort(function (a, b2) { return (tpNavCache[a].t || 0) - (tpNavCache[b2].t || 0); });
-        keys.slice(0, keys.length - TP_NAV_CACHE_MAX + 100).forEach(function (k) { delete tpNavCache[k]; });
-    }
+    tpTrimByTime(tpNavCache, TP_NAV_CACHE_MAX, 't', 100);
     saveJson(TP_NAV_CACHE_KEY, tpNavCache);
 }
 /* 旧键带圈类型（6 段），新键已去掉：升级时按去 mode 合并，并把旧 s 落进对应构成，
@@ -1354,7 +1356,7 @@ var tpStopCache = loadJson(TP_STOP_CACHE_KEY, {});
 if (!tpStopCache || typeof tpStopCache !== 'object') tpStopCache = {};
 
 function tpStopCacheKey(cityKey, kind, name) {
-    return String(cityKey || '') + '|' + kind + '|' + String(name || '').replace(/\s+/g, '');
+    return String(cityKey || '') + '|' + kind + '|' + tpNoSpace(name);
 }
 function tpStopCacheGet(cityKey, kind, name, lng, lat) {
     var e = tpStopCache[tpStopCacheKey(cityKey, kind, name)];
@@ -1367,11 +1369,7 @@ function tpStopCachePut(cityKey, kind, name, lng, lat, lines) {
     tpStopCache[tpStopCacheKey(cityKey, kind, name)] = {
         t: Date.now(), lng: lng, lat: lat, lines: lines.slice(0, 40)
     };
-    var keys = Object.keys(tpStopCache);
-    if (keys.length > TP_STOP_CACHE_MAX) {
-        keys.sort(function (a, b) { return (tpStopCache[a].t || 0) - (tpStopCache[b].t || 0); });
-        keys.slice(0, keys.length - TP_STOP_CACHE_MAX + 100).forEach(function (k) { delete tpStopCache[k]; });
-    }
+    tpTrimByTime(tpStopCache, TP_STOP_CACHE_MAX, 't', 100);
     saveJson(TP_STOP_CACHE_KEY, tpStopCache);
 }
 
@@ -1381,8 +1379,8 @@ function tpStopCachePut(cityKey, kind, name, lng, lat, lines) {
 function tpIsochronePolygons(origin, originR, stations) {
     var minLng = origin[0], maxLng = origin[0], minLat = origin[1], maxLat = origin[1];
     function expand(lng, lat, r) {
-        var dLat = r / 110540;
-        var dLng = r / (111320 * Math.cos(lat * Math.PI / 180));
+        var dLat = r / TP_M_PER_LAT_DEG;
+        var dLng = r / tpMetersPerLngDeg(lat);
         if (lng - dLng < minLng) minLng = lng - dLng;
         if (lng + dLng > maxLng) maxLng = lng + dLng;
         if (lat - dLat < minLat) minLat = lat - dLat;
@@ -1391,8 +1389,8 @@ function tpIsochronePolygons(origin, originR, stations) {
     expand(origin[0], origin[1], originR);
     stations.forEach(function (st) { expand(st.lng, st.lat, st.radius); });
     var latMid = (minLat + maxLat) / 2;
-    var dLat = TP_GRID_CELL / 110540;
-    var dLng = TP_GRID_CELL / (111320 * Math.cos(latMid * Math.PI / 180));
+    var dLat = TP_GRID_CELL / TP_M_PER_LAT_DEG;
+    var dLng = TP_GRID_CELL / tpMetersPerLngDeg(latMid);
     var pad = 2;
     minLng -= pad * dLng; maxLng += pad * dLng;
     minLat -= pad * dLat; maxLat += pad * dLat;
@@ -1408,15 +1406,15 @@ function tpIsochronePolygons(origin, originR, stations) {
     function fillDisk(lng, lat, r) {
         var cx = Math.round((lng - minLng) / dLng);
         var cy = Math.round((lat - minLat) / dLat);
-        var mx = r / (111320 * Math.cos(lat * Math.PI / 180)) / dLng;
-        var my = r / 110540 / dLat;
+        var mx = r / tpMetersPerLngDeg(lat) / dLng;
+        var my = r / TP_M_PER_LAT_DEG / dLat;
         var x0 = Math.max(0, Math.floor(cx - mx)), x1 = Math.min(nx - 1, Math.ceil(cx + mx));
         var y0 = Math.max(0, Math.floor(cy - my)), y1 = Math.min(ny - 1, Math.ceil(cy + my));
-        var ky = 111320 * Math.cos(lat * Math.PI / 180);
+        var ky = tpMetersPerLngDeg(lat);
         for (var y = y0; y <= y1; y++) {
             for (var x = x0; x <= x1; x++) {
                 var ddx = (x - cx) * dLng * ky;
-                var ddy = (y - cy) * dLat * 110540;
+                var ddy = (y - cy) * dLat * TP_M_PER_LAT_DEG;
                 if (ddx * ddx + ddy * ddy <= r * r) grid[y * nx + x] = 1;
             }
         }
@@ -1456,7 +1454,7 @@ function tpMarchingSquares(grid, W, H, minLng, minLat, dLng, dLat) {
         }
     }
     var rings = tpChainSegments(segs);
-    var tol = 30 / 110540;
+    var tol = 30 / TP_M_PER_LAT_DEG;
     var simplified = [];
     rings.forEach(function (r) {
         var s = tpSimplifyRing(r, tol);

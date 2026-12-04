@@ -546,9 +546,11 @@ function parseHashOrigin() {
     return m ? decodeURIComponent(m[1]) : null;
 }
 
-function pushHash(gid) {   // gid 为 null 时清 hash（回全城视图）
-    var url = location.pathname + location.search + (gid ? '#origin=' + encodeURIComponent(gid) : '');
-    history.pushState(null, '', url);
+function originUrl(gid) {  // gid 为 null 时清 hash（回全城视图）
+    return location.pathname + location.search + (gid ? '#origin=' + encodeURIComponent(gid) : '');
+}
+function pushHash(gid) {
+    history.pushState(null, '', originUrl(gid));
 }
 
 window.addEventListener('popstate', function () {
@@ -702,9 +704,16 @@ function showMapPlaceholder() {
 }
 
 /* ============ 数据加载 ============ */
+/* 所有 JSON 端点共用：非 2xx 一律抛错，交给各自调用点的 catch 处理 */
+function fetchJSON(url) {
+    return fetch(url).then(function (r) {
+        if (!r.ok) throw new Error(r.status);
+        return r.json();
+    });
+}
+
 function loadCityIndex() {
-    fetch('data/index.json')
-        .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+    fetchJSON('data/index.json')
         .then(function (data) {
             cityList = (data && data.cities) || [];
             var sel = document.getElementById('citySelect');
@@ -745,11 +754,10 @@ function selectCity(city) {
     document.getElementById('rankBody').innerHTML = '';
     document.getElementById('rankCount').innerHTML = '<span class="spinner"></span> 数据加载中…';
     Promise.all([
-        fetch('data/' + city + '/meta.json').then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); }),
-        fetch('data/' + city + '/stations.json').then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); }),
+        fetchJSON('data/' + city + '/meta.json'),
+        fetchJSON('data/' + city + '/stations.json'),
         // lines.json 为可选项（旧数据可能不存在），缺失时按无线处理
-        fetch('data/' + city + '/lines.json').then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
-            .catch(function () { return { lines: [] }; })
+        fetchJSON('data/' + city + '/lines.json').catch(function () { return { lines: [] }; })
     ]).then(function (res) {
         if (city !== currentCity) return;   // 已切走，丢弃过期结果
         meta = res[0];
@@ -781,8 +789,7 @@ function selectCity(city) {
 function loadRows(gid) {
     var key = currentCity + ':' + gid;
     if (rowsCache[key]) return Promise.resolve(rowsCache[key]);
-    return fetch('data/' + currentCity + '/rows/' + gid + '.json')
-        .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+    return fetchJSON('data/' + currentCity + '/rows/' + gid + '.json')
         .then(function (data) {
             rowsCache[key] = data;
             return data;
@@ -1117,7 +1124,7 @@ function enterOriginView(g, histMode) {
     view = 'origin';
     document.body.classList.add('origin-view');
     if (histMode === 'replace') {
-        history.replaceState(null, '', location.pathname + location.search + '#origin=' + encodeURIComponent(g.id));
+        history.replaceState(null, '', originUrl(g.id));
     } else if (histMode !== 'none') {
         pushHash(g.id);
     }

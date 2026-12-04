@@ -465,12 +465,7 @@ function amapRequest(label, opts) {
 var commuteCache = loadJson('house_tool_commute_cache', {}) || {};
 
 function persistCommuteCache() {
-    var keys = Object.keys(commuteCache);
-    if (keys.length > 900) {
-        var trimmed = {};
-        keys.slice(-500).forEach(function (k) { trimmed[k] = commuteCache[k]; });
-        commuteCache = trimmed;
-    }
+    commuteCache = trimByInsertion(commuteCache, 900, 500);
     saveJson('house_tool_commute_cache', commuteCache);
 }
 
@@ -493,6 +488,14 @@ function loadJson(key, fallback) {
 }
 function saveJson(key, value) {
     try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* 配额满时静默忽略 */ }
+}
+/* 按插入顺序保留最近 keep 条：超过 max 才裁剪。返回新对象，调用方需接住返回值。
+ * 注意与按时间排序的裁剪区分——对象对已有 key 重新赋值不会移动插入位置。 */
+function trimByInsertion(cache, max, keep) {
+    if (Object.keys(cache).length <= max) return cache;
+    var out = {};
+    if (keep > 0) Object.keys(cache).slice(-keep).forEach(function (k) { out[k] = cache[k]; });
+    return out;
 }
 /* lz-string 压缩缓存的通用读取：TTL 过期或解压/解析失败即删条目并回写；
  * 解压为空串属于旧数据，只返回 null、不删（与既有圈几何/线路缓存口径一致）。
@@ -536,8 +539,7 @@ function rememberPoi(poi, kw, city) {
     var e = poiEntry(poi);
     if (kw) {
         geocodeCache[geoKey(kw, city)] = e;
-        var keys = Object.keys(geocodeCache);
-        if (keys.length > 500) keys.slice(0, keys.length - 400).forEach(function (k) { delete geocodeCache[k]; });
+        geocodeCache = trimByInsertion(geocodeCache, 500, 400);
         saveJson(GEO_CACHE_KEY, geocodeCache);
     }
     importedPois = importedPois.filter(function (x) { return entryKey(x) !== entryKey(e); });

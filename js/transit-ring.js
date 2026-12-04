@@ -26,7 +26,13 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     var busAreaCap = want === 'SUBWAY' ? 0
         : Math.min(TP_MAX_BUS_AREA, 2 + Math.round(minutes * 0.1));
     var heap = tpMakeHeap();
-    var kx = 111320 * Math.cos(origin[1] * Math.PI / 180);
+    var kx = tpMetersPerLngDeg(origin[1]);
+    /* 诊断采样：数组只保留前 limit 条，避免长时间建圈时 __tpDebug 无限增长 */
+    function pushDiag(arr, value, limit, dedup) {
+        if (arr.length >= limit || (dedup && arr.indexOf(value) >= 0)) return;
+        arr.push(value);
+    }
+    function round3(x) { return Math.round(x * 1000) / 1000; }
     var searchCity = comp.city || cityName || '';
     var cityKey = String(searchCity || '').replace(/市$/, '').trim();
     /* 本圈的出发时段：圈把时段快照在 departBucket/departPin 上（见 addCircleFrom），
@@ -135,8 +141,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 } : null,
                 biasSamples: navBiasSamples, midAnchors: navMidAnchors, midRaised: navMidRaised,
                 biasStats: navBiasStats, biasByKind: {
-                    metro: Math.round(navBiasByKind.metro * 1000) / 1000,
-                    bus: Math.round(navBiasByKind.bus * 1000) / 1000
+                    metro: round3(navBiasByKind.metro),
+                    bus: round3(navBiasByKind.bus)
                 },
                 extraLines: navExtraLoaded,
                 extraChecked: navExtraCheckNames,
@@ -168,6 +174,10 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     function kindAllowed(kind) {
         return kind === 'metro' ? !noMetro : (kind === 'bus' ? !noBus : false);
     }
+    /* 还没复核过、且模型估值可用的站：首轮采样/近失补查共用，避免任一池子口径漂移。 */
+    function pendingNode(n) {
+        return kindAllowed(n.kind) && isFinite(n.best) && !n.navSec && !n.navNoSol;
+    }
     function modeAllowed(m) {
         if (m === 'SUBWAY') return !noMetro;
         if (m === 'BUS') return !noBus;
@@ -190,7 +200,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
 
     function gridIdx(lng, lat) {
         return Math.floor((lng - origin[0]) * kx / TP_XFER_RADIUS) + '|' +
-            Math.floor((lat - origin[1]) * 110540 / TP_XFER_RADIUS);
+            Math.floor((lat - origin[1]) * TP_M_PER_LAT_DEG / TP_XFER_RADIUS);
     }
     function gridAdd(node) {
         var k = gridIdx(node.lng, node.lat);
@@ -199,7 +209,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     function neighborsAround(lng, lat, radius) {
         var out = [];
         var bx = Math.floor((lng - origin[0]) * kx / TP_XFER_RADIUS);
-        var by = Math.floor((lat - origin[1]) * 110540 / TP_XFER_RADIUS);
+        var by = Math.floor((lat - origin[1]) * TP_M_PER_LAT_DEG / TP_XFER_RADIUS);
         for (var dx = -1; dx <= 1; dx++) {
             for (var dy = -1; dy <= 1; dy++) {
                 var list = grid[(bx + dx) + '|' + (by + dy)];
@@ -467,7 +477,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         var ck = cityKey + '|' + q;
         function noteRejected(f) {
             (f.rejected || []).forEach(function (nm) {
-                if (ucRejected.length < 20 && ucRejected.indexOf(nm) < 0) ucRejected.push(nm);
+                pushDiag(ucRejected, nm, 20, true);
             });
         }
         var hit = tpLineCache.get(ck);
@@ -767,6 +777,17 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         return next();
     }
 
+    /* 重跑模型前的复位：清 best；只有不带锚点的预跑/补线遍才清 modelBest。
+     * 第二遍必须保留 modelBest——computeNavBias/computeLineScales 靠它反推系数。 */
+    function resetForPass(clearModel) {
+        Object.keys(nodes).forEach(function (k) {
+            nodes[k].best = Infinity;
+            if (clearModel) nodes[k].modelBest = Infinity;
+        });
+        heap = tpMakeHeap();
+        seedNodes();
+    }
+
     function step() {
         for (;;) {
             if (aborted()) { terminate(true); return; }
@@ -956,7 +977,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                         if (targetKey && n.key === targetKey && sec < targetMid) targetMid = sec;
                         if (!isFinite(n.navMid) || sec < n.navMid) {
                             n.navMid = sec;
-                            if (navMidNames.length < 30) navMidNames.push(n.name + '/' + Math.round(sec / 60));
+                            pushDiag(navMidNames, n.name + '/' + Math.round(sec / 60), 30);
                         }
                     }
                 }
@@ -1060,7 +1081,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         var cands = [];
         Object.keys(nodes).forEach(function (k) {
             var n = nodes[k];
-            if (!kindAllowed(n.kind) || !isFinite(n.best) || n.navSec || n.navNoSol) return;
+            if (!pendingNode(n)) return;
             if (!navExtraKeys[n.via || '']) return;
             if (n.best > horizonSec || n.best < targetSec * 0.82) return;
             cands.push({ key: k, sec: n.best });
@@ -1125,7 +1146,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         navWalkObs.n++;
         navWalkObs.d += w.d;
         navWalkObs.t += w.t;
-        if (navWalkObs.kmh.length < 120) navWalkObs.kmh.push(w.d / w.t * 3.6);
+        pushDiag(navWalkObs.kmh, w.d / w.t * 3.6, 120);
     }
     function navWalkPct(p) {
         var a = navWalkObs.kmh.slice().sort(function (x, y) { return x - y; });
@@ -1214,7 +1235,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         var certain = [], boundary = [];
         Object.keys(nodes).forEach(function (k) {
             var n = nodes[k];
-            if (!kindAllowed(n.kind) || !isFinite(n.best) || n.navSec || n.navNoSol) return;
+            if (!pendingNode(n)) return;
             // 不设窄带：模型偏快时真实 80 分钟的站会被估成 45 分钟，只查「接近目标」的站
             // 永远碰不到它。所有可能进圈的站都进候选池，只是分成两类。
             if (n.best > horizonSec) return;
@@ -1262,7 +1283,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 if (cal.length + boundaryCal.length >= calMax) return;
                 var v = nodes[x.key].via || '';
                 if (!v || seen[v] || trust.lines[v]) {
-                    if (navCalSkip.length < 16) navCalSkip.push(nodes[x.key].name + '/' + Math.round(x.sec / 60) + '/' + (v || '-') + '/' + (seen[v] || trust.lines[v] ? 'dup' : 'novia'));
+                    pushDiag(navCalSkip, nodes[x.key].name + '/' + Math.round(x.sec / 60) + '/' + (v || '-') + '/' + (seen[v] || trust.lines[v] ? 'dup' : 'novia'), 16);
                     return;
                 }
                 seen[v] = 1;
@@ -1364,10 +1385,10 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     function takeNavHit(e, node) {
         if (!e) return false;
         if (navNoSolLive(e, want)) { node.navNoSol = 1; navNoSolHits++; return true; }
-        var sec = navHitSec(e, want);
-        if (!isFinite(sec) || sec <= 0) return false;
-        node.navSec = sec;
-        node.navKind = navHitKind(e, want);
+        var hit = navHit(e, want);
+        if (!isFinite(hit.sec) || hit.sec <= 0) return false;
+        node.navSec = hit.sec;
+        node.navKind = hit.kind;
         // w 量的是「当时采信那套方案」的最后步行；跨构成复用 b 值时配的是另一套方案，
         // 扣它会把到达时刻算早，保守起见只在构成一致时允许扣
         node.navTailUsable = !!(e.mo === node.navKind);
@@ -1516,7 +1537,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     }
     function tpBiasPct(arr, p) {
         var q = tpBiasQuantile(arr, p);
-        return isFinite(q) ? Math.round(q * 1000) / 1000 : null;
+        return isFinite(q) ? round3(q) : null;
     }
     function tpClampBias(v) {
         return Math.max(TP_NAV_BIAS_MIN, Math.min(TP_NAV_BIAS_MAX, v));
@@ -1607,7 +1628,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         var groups = {}, hubGroups = {}, midDoubt = [], uncalGroups = {}, edgeGroups = {}, total = 0;
         Object.keys(nodes).forEach(function (k) {
             var n = nodes[k];
-            if (!kindAllowed(n.kind) || !isFinite(n.best) || n.navSec || n.navNoSol) return;
+            if (!pendingNode(n)) return;
             // 与第二遍松弛同口径：接驳/候车按站点类型的偏差，乘车按该线的修正因子
             var ride = n.rideSec || 0;
             var access = Math.max(0, n.best - ride);
@@ -1680,10 +1701,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         var edgeOut = perLineNearest(edgeGroups);
         var edgePicked = takeCapped(edgeOut, TP_NAV_EDGE_AUDIT_MAX, seen);
         edgePicked.forEach(function (x) {
-            if (navEdgeNames.length < 20) {
-                navEdgeNames.push(nodes[x.key].name + '/' +
-                    Math.round(nodes[x.key].best / 60) + '/' + (nodes[x.key].via || '-'));
-            }
+            pushDiag(navEdgeNames, nodes[x.key].name + '/' +
+                Math.round(nodes[x.key].best / 60) + '/' + (nodes[x.key].via || '-'), 20);
         });
         navEdgeAudited = edgePicked.length;
         out = out.concat(edgePicked);
@@ -1700,7 +1719,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     function lineScalesDebug() {
         var out = {};
         Object.keys(lineScales).forEach(function (q) {
-            out[q] = Math.round(lineScales[q] * 1000) / 1000;
+            out[q] = round3(lineScales[q]);
         });
         return out;
     }
@@ -1774,9 +1793,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 timeScale = 1;
                 preRun = true;
                 stage('重算模型');
-                Object.keys(nodes).forEach(function (k) { nodes[k].best = Infinity; nodes[k].modelBest = Infinity; });
-                heap = tpMakeHeap();
-                seedNodes();
+                resetForPass(true);
                 step();
                 return;
             }
@@ -1815,9 +1832,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         // 偏差在第二遍松弛里统一生效，锚点站仍以导航原始时间为准（touch 在下面覆盖）
         timeScale = navBias;
         // 即使一个锚点都没有也要重跑：偏差系数是在这第二遍里生效的，直接 finish 就等于没修正
-        Object.keys(nodes).forEach(function (k) { nodes[k].best = Infinity; });
-        heap = tpMakeHeap();
-        seedNodes();
+        resetForPass(false);
         Object.keys(nodes).forEach(function (k) {
             var n = nodes[k];
             // 锚点必须是「到站时刻」：门到门时间末尾那段下车后步行不算进圈内时间
@@ -2078,9 +2093,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 discoverRemoteTransfers(function () {
                     rescueMetroGaps(function (gapLoadedAny) {
                         if (busRescuePicked.length || gapLoadedAny) {
-                            Object.keys(nodes).forEach(function (k) { nodes[k].best = Infinity; nodes[k].modelBest = Infinity; });
-                            heap = tpMakeHeap();
-                            seedNodes();
+                            resetForPass(true);
                             step();
                             return;
                         }
@@ -2124,7 +2137,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             var a = path[i], b = path[i + 1];
             var seg = tpDist(a, b);
             var lat = (a[1] + b[1]) * Math.PI / 360;
-            var kx = 111320 * Math.cos(lat), ky = 110540;
+            var kx = 111320 * Math.cos(lat), ky = TP_M_PER_LAT_DEG;
             var ax = (a[0] - pt[0]) * kx, ay = (a[1] - pt[1]) * ky;
             var bx = (b[0] - pt[0]) * kx, by = (b[1] - pt[1]) * ky;
             var dx = bx - ax, dy = by - ay;
@@ -2214,7 +2227,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         });
         rejected.sort(function (a, b) { return a.final - b.final; });
         debugInfo({
-            bias: Math.round(navBias * 1000) / 1000, routes: routeCount, failedQueries: failedQueries,
+            bias: round3(navBias), routes: routeCount, failedQueries: failedQueries,
             rejected: rejected.slice(0, 24),
             areaLeft: areaCap - areaUsed, blindCount: blind.length, blindSample: blind.slice(0, 8),
             loadedLines: Object.keys(routes),
