@@ -30,7 +30,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     // 地铁站名探测：按站名补全周边公交站的线路表（不占区域检索预算）
     var metroProbeUsed = 0, metroProbeDone = false, metroProbeCacheHits = 0, metroProbeStopN = 0;
     var metroProbePicked = [], metroProbeLines = [], metroProbeDirty = false;
-    var metroProbeCandidatesDebug = [], probeScreenDebug = [];
+    var metroProbeCandidatesDebug = [], probeScreenDebug = [], termCandidatesDebug = [];
     var metroProbeCap = want === 'SUBWAY' ? 0 : TP_MAX_METRO_PROBE;
     var heap = tpMakeHeap();
     var kx = tpMetersPerLngDeg(origin[1]);
@@ -96,7 +96,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             probe: {
                 used: metroProbeUsed, cap: metroProbeCap, cacheHits: metroProbeCacheHits,
                 picked: metroProbePicked, candidates: metroProbeCandidatesDebug,
-                screened: probeScreenDebug, lines: metroProbeLines, stops: metroProbeStopN
+                screened: probeScreenDebug, lines: metroProbeLines, stops: metroProbeStopN,
+                term: termCandidatesDebug
             },
             horizon: Math.round(horizonSec / 60),
             caps: { area: areaCap, metro: TP_MAX_LINE_METRO, bus: busCap, nav: navCap },
@@ -2020,13 +2021,16 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
      * 没有地铁站名、address 却写着接驳线的站（宝安公路站 241m 处的红林路蕰川公路）。
      * 远端带仍是「单线、≥8km、模型 ≤ 目标」里最早到的 10 个（芦恒路这类地铁末端站）；
      * 另设 3–6km 短程带 4 个独立名额，补进宝安公路这类内圈接驳线接入点。两带分开排序，
-     * 避免短程站挤掉芦恒路、让沁兰园退回圈外。 */
+     * 避免短程站挤掉芦恒路、让沁兰园退回圈外。
+     * 线端带：已加载轨道线的首末站再单列名额。迪士尼这类度假区终点站的 POI 地址只写
+     * 轨道线（还夹着在建 21 号线），过不了「挂线数 ≤1」，也挤不进「最早到的 10 个」；
+     * 但国际旅游度假区1路/浦东51路只能从这里进网，否则整片度假区到不了。 */
     function probeRadius(n) {
         var remain = Math.max(0, targetSec - n.best);
         return Math.max(TP_METRO_PROBE_MIN_RADIUS, Math.round(Math.min(stationRadius, remain * walkMs / TP_DETOUR)));
     }
     function metroProbeCandidates() {
-        var far = [], mid = [], near = [], seenFar = {}, seenMid = {}, seenNear = {};
+        var far = [], mid = [], near = [], term = [], seenFar = {}, seenMid = {}, seenNear = {}, seenTerm = {};
         function valid(k) {
             var n = nodes[k];
             return n && n.kind === 'metro' && isFinite(n.best) && n.best <= targetSec &&
@@ -2046,6 +2050,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         // 不参与远端排序，避免把芦恒路挤出名单；宝安公路就是这一带接出宝山32路。
         var nearCap = metroProbeCap ? TP_METRO_PROBE_NEAR_CAP : 0;
         var midCap = metroProbeCap ? TP_METRO_PROBE_MID_CAP : 0;
+        var termCap = metroProbeCap ? TP_METRO_PROBE_TERMINAL_CAP : 0;
         if (nearCap) Object.keys(nodes).forEach(function (k) {
             if (!valid(k)) return;
             var n = nodes[k], d = tpDist(origin, [n.lng, n.lat]);
@@ -2077,8 +2082,51 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         // 短程带内部按「离起点多远 × 还剩多少时间」降序：两样都大的站才最可能接出
         // 新的横向线。这个排序只作用于独立名额，不参与远端带的芦恒路选择。
         near.sort(function (a, b) { return (b.score - a.score) || (a.sec - b.sec); });
-        var chosen = far.slice(0, metroProbeCap)
-            .concat(mid.slice(0, midCap), near.slice(0, nearCap));
+        var chosenFar = far.slice(0, metroProbeCap);
+        var chosenMid = mid.slice(0, midCap);
+        var chosenNear = near.slice(0, nearCap);
+        var chosen = chosenFar.concat(chosenMid, chosenNear);
+        /* 线端带：已加载轨道线的首末站。不能按 node.lines 判「单线」——迪士尼站 POI
+         * 地址写「(在建)21号线;11号线」，会把自己伪装成双线换乘站；按线路站序的首末站
+         * 识别才可靠。远端带先按最早到的 10 个挑，46 分钟的迪士尼排不进去，故线端单列
+         * 2 个名额，按「离起点距离 × 剩余步行半径」降序：距离远说明是度假区/新城末端，
+         * 剩余时间长说明接出去还能走远。国际旅游度假区1路/浦东51路只能从这里进网。 */
+        if (termCap) {
+            var taken = {};
+            chosen.forEach(function (c) { taken[c.key] = 1; });
+            var termKeys = {};
+            Object.keys(routes).forEach(function (q) {
+                (routes[q] || []).forEach(function (rt) {
+                    if (!rt || rt.mode !== 'SUBWAY' || !rt.keys || rt.keys.length < 2) return;
+                    termKeys[rt.keys[0]] = 1;
+                    termKeys[rt.keys[rt.keys.length - 1]] = 1;
+                });
+            });
+            Object.keys(termKeys).forEach(function (k) {
+                var n = nodes[k];
+                if (!n || n.kind !== 'metro' || !isFinite(n.best) || n.best > targetSec) return;
+                var d = tpDist(origin, [n.lng, n.lat]);
+                if (d < TP_METRO_PROBE_MIN_M) return;
+                var gk = stationGroupKey('metro', n.name);
+                if (taken[k] || seenTerm[gk]) return;
+                seenTerm[gk] = 1;
+                var r = probeRadius(n);
+                // 周边已有线路信息的公交站数：只进诊断，帮助判断线端是不是公交孤岛
+                var busNear = 0;
+                Object.keys(nodes).forEach(function (bk) {
+                    var b = nodes[bk];
+                    if (b.kind !== 'bus' || !isFinite(b.best) || !Object.keys(b.lines).length) return;
+                    if (tpDist([n.lng, n.lat], [b.lng, b.lat]) <= r) busNear++;
+                });
+                term.push({ key: k, sec: n.best, dist: d, radius: r, bus: busNear, band: 'term' });
+            });
+            term.sort(function (a, b) { return (b.dist * b.radius) - (a.dist * a.radius); });
+            termCandidatesDebug = term.map(function (c) {
+                return { n: nodes[c.key] && nodes[c.key].name, min: Math.round(c.sec / 60),
+                    d: Math.round(c.dist), bus: c.bus, r: c.radius };
+            });
+            chosen = chosen.concat(term.slice(0, termCap));
+        }
         metroProbeCandidatesDebug = chosen.map(function (c) {
             return { n: nodes[c.key] && nodes[c.key].name, min: Math.round(c.sec / 60),
                 d: Math.round(c.dist), score: c.score ? Math.round(c.score / 1000) : 0,
