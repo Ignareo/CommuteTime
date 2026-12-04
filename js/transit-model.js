@@ -460,13 +460,23 @@ var TP_BUS_AREA_RADIUS = 1000;
 /* 地铁站名探测：公交站 POI 的 address 是高德侧唯一的线路入口，但同一站按方向拆成
  * 多个 POI 时，区域检索吸收到的那个可能只列单向线路（实测浦星公路芦恒路图里 2 条、
  * 实际 6 条，闵行12路因此整条线进不了网）。StationSearch 按站名一次返回同名站的
- * 全部 buslines，不占 PlaceSearch 周边检索额度，也不受 areaTried 影响。
- * 只探「单线、到达早、离起点远」的地铁站：单线站没有远端换乘补查（ln≥2）覆盖，
- * 到达早才有剩余时间让新发现的公交线把圈延伸出去；起点 8km 内属于首轮公交检索与
- * 地铁区域补查覆盖的内圈，线路表大多已经吸收过，探测收益低。 */
-var TP_MAX_METRO_PROBE = 10;                     // 站名探测次数上限（不占区域检索预算）
-var TP_METRO_PROBE_MIN_M = 8000;                 // 只探内圈之外的站
-var TP_METRO_PROBE_RADIUS = 600;                 // 只吸收站点 600m 内的同名公交站
+ * 全部 buslines；再按坐标搜周边公交站，补上「名字不含地铁站名、但 address 里有接驳线」
+ * 的站（实测宝安公路站 241m 处的红林路蕰川公路挂着宝山32路）。两条通道都走探测缓存，
+ * 不占 PlaceSearch 区域检索额度，也不受 areaTried 影响。
+ * 单线地铁站没有远端换乘补查（ln≥2）覆盖。远端仍按原规则取「离起点 ≥8km、模型 ≤ 目标」
+ * 里最早到的 10 个——试过把 3–8km 混进同一张名单，都会挤掉芦恒路（闵行12路的接入点）、
+ * 让沁兰园退回圈外。故短程带另设 4 个名额：3–6km、已消耗 45% 以上目标时长的单线站，
+ * 带内按「距离 × 剩余时间」降序取，补进宝安公路这类 5.5km 的接驳线接入点而不占远端名额
+ * （放宽到 8km 会先挑同济大学/赤峰路/富锦路/大柏树这些 6.8–7.5km 站，宝安公路排第 7）。
+ * 探测半径与该站剩余时间、下车后步行上限联动：min(stationWalkMax, 剩余时间×配速/绕行)，
+ * 不另设上限，只留一个下限避免剩余时间极少时只搜到脚下。 */
+var TP_MAX_METRO_PROBE = 10;                     // 远端站名探测次数上限（不占区域检索预算）
+var TP_METRO_PROBE_MIN_M = 8000;                 // 远端带下限
+var TP_METRO_PROBE_NEAR_MIN_M = 3000;            // 短程带下限（与远端带之间留出内圈）
+var TP_METRO_PROBE_NEAR_MAX_M = 6000;            // 短程带上限，避免 6.8km 以上站吃掉名额
+var TP_METRO_PROBE_NEAR_CAP = 4;                 // 短程带独立名额，不能挤掉远端站
+var TP_METRO_PROBE_NEAR_MIN_RATIO = 0.45;        // 短程带只探已经走过 45% 目标时长的站
+var TP_METRO_PROBE_MIN_RADIUS = 300;             // 探测半径下限
 /* 每条探测最多加载 2 条新线：一个接驳站常挂 6~10 条线，全量加载会把后面的站挤出名额，
  * 真正缺失的横向线（浦星公路芦恒路 buslines 的首条就是闵行12路）反而轮不到。 */
 var TP_MAX_PROBE_LINES = 2;
@@ -1386,8 +1396,9 @@ function tpStopCachePut(cityKey, kind, name, lng, lat, lines) {
     saveJson(TP_STOP_CACHE_KEY, tpStopCache);
 }
 
-/* 地铁站名探测缓存：{城市|站名: {t, lng, lat, stops:[[站名,lng,lat,[线路]],…]}}。
- * 命中时只把站点并回线网，不再发 StationSearch；坐标校验避免外区同名站串用。 */
+/* 地铁站名探测缓存：{城市|站名: {t, lng, lat, rad, stops:[[站名,lng,lat,[线路]],…]}}。
+ * 命中时只把站点并回线网，不再发请求；坐标校验避免外区同名站串用，半径校验避免
+ * 旧的小半径结果冒充新半径（探测半径随剩余时间/步行上限变化）。v2 前缀让旧缓存自然失效。 */
 var TP_PROBE_CACHE_KEY = 'house_tool_transit_probe_cache';
 var TP_PROBE_CACHE_MAX = 400;
 var TP_PROBE_CACHE_TTL = 30 * 24 * 3600 * 1000;
@@ -1395,18 +1406,19 @@ var tpProbeCache = loadJson(TP_PROBE_CACHE_KEY, {});
 if (!tpProbeCache || typeof tpProbeCache !== 'object') tpProbeCache = {};
 
 function tpProbeCacheKey(cityKey, name) {
-    return String(cityKey || '') + '|' + tpNoSpace(name);
+    return 'v2|' + String(cityKey || '') + '|' + tpNoSpace(name);
 }
-function tpProbeCacheGet(cityKey, name, lng, lat) {
+function tpProbeCacheGet(cityKey, name, lng, lat, radius) {
     var e = tpProbeCache[tpProbeCacheKey(cityKey, name)];
     if (!e || !e.stops || Date.now() - (e.t || 0) > TP_PROBE_CACHE_TTL) return null;
+    if (!(e.rad >= radius)) return null;
     if (isFinite(e.lng) && isFinite(e.lat) && tpDist([e.lng, e.lat], [lng, lat]) > 1000) return null;
     return e.stops;
 }
-function tpProbeCachePut(cityKey, name, lng, lat, stops) {
+function tpProbeCachePut(cityKey, name, lng, lat, radius, stops) {
     if (!cityKey || !stops || !stops.length) return;
     tpProbeCache[tpProbeCacheKey(cityKey, name)] = {
-        t: Date.now(), lng: lng, lat: lat, stops: stops.slice(0, 40)
+        t: Date.now(), lng: lng, lat: lat, rad: radius, stops: stops.slice(0, 100)
     };
     tpTrimByTime(tpProbeCache, TP_PROBE_CACHE_MAX, 't', 50);
     saveJson(TP_PROBE_CACHE_KEY, tpProbeCache);

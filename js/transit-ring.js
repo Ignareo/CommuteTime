@@ -28,6 +28,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     // 地铁站名探测：按站名补全周边公交站的线路表（不占区域检索预算）
     var metroProbeUsed = 0, metroProbeDone = false, metroProbeCacheHits = 0, metroProbeStopN = 0;
     var metroProbePicked = [], metroProbeLines = [], metroProbeDirty = false;
+    var metroProbeCandidatesDebug = [];
     var metroProbeCap = want === 'SUBWAY' ? 0 : TP_MAX_METRO_PROBE;
     var heap = tpMakeHeap();
     var kx = tpMetersPerLngDeg(origin[1]);
@@ -92,7 +93,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             busArea: { used: busAreaUsed, cap: busAreaCap, lines: lineBusRescue },
             probe: {
                 used: metroProbeUsed, cap: metroProbeCap, cacheHits: metroProbeCacheHits,
-                picked: metroProbePicked, lines: metroProbeLines, stops: metroProbeStopN
+                picked: metroProbePicked, candidates: metroProbeCandidatesDebug,
+                lines: metroProbeLines, stops: metroProbeStopN
             },
             horizon: Math.round(horizonSec / 60),
             caps: { area: areaCap, metro: TP_MAX_LINE_METRO, bus: busCap, nav: navCap },
@@ -1943,38 +1945,123 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
 
     /* 地铁站名探测：公交站 address 按方向拆成多个 POI，区域检索吸收到的那个可能只列
      * 单向线路（浦星公路芦恒路图里 2 条、实际 6 条，闵行12路整条线因此进不了网）。
-     * StationSearch 按站名一次返回同名站的全部 buslines，补进节点后由重跑松弛传播。
-     * 只探单线、到达早、离起点远的地铁站：剩余时间多才有延伸价值，单线站没有远端
-     * 换乘补查（ln≥2）覆盖；起点 8km 内属于首轮检索与区域补查的内圈，不必再探。 */
+     * StationSearch 按站名取同名站的全部 buslines，再按坐标搜周边公交站，补上名字里
+     * 没有地铁站名、address 却写着接驳线的站（宝安公路站 241m 处的红林路蕰川公路）。
+     * 远端带仍是「单线、≥8km、模型 ≤ 目标」里最早到的 10 个（芦恒路这类地铁末端站）；
+     * 另设 3–6km 短程带 4 个独立名额，补进宝安公路这类内圈接驳线接入点。两带分开排序，
+     * 避免短程站挤掉芦恒路、让沁兰园退回圈外。 */
+    function probeRadius(n) {
+        var remain = Math.max(0, targetSec - n.best);
+        return Math.max(TP_METRO_PROBE_MIN_RADIUS, Math.round(Math.min(stationRadius, remain * walkMs / TP_DETOUR)));
+    }
     function metroProbeCandidates() {
-        var out = [], seen = {};
-        Object.keys(nodes).forEach(function (k) {
+        var far = [], near = [], seenFar = {}, seenNear = {};
+        function valid(k) {
             var n = nodes[k];
-            if (n.kind !== 'metro') return;
-            if (!isFinite(n.best) || n.best > targetSec) return;
-            if (Object.keys(n.lines).length > 1) return;
-            var d = tpDist(origin, [n.lng, n.lat]);
+            return n && n.kind === 'metro' && isFinite(n.best) && n.best <= targetSec &&
+                Object.keys(n.lines).length <= 1;
+        }
+        // 远端带：原来的 8km 外、最早到站优先。它承担芦恒路这类地铁末端站的接入线。
+        Object.keys(nodes).forEach(function (k) {
+            if (!valid(k)) return;
+            var n = nodes[k], d = tpDist(origin, [n.lng, n.lat]);
             if (d < TP_METRO_PROBE_MIN_M) return;
-            // 同名异地的站只探一次；600m 半径足够覆盖它的接驳站
             var gk = stationGroupKey('metro', n.name);
-            if (seen[gk]) return;
-            seen[gk] = 1;
-            out.push({ key: k, sec: n.best, dist: d });
+            if (seenFar[gk]) return;
+            seenFar[gk] = 1;
+            far.push({ key: k, sec: n.best, dist: d, radius: probeRadius(n), band: 'far' });
         });
-        out.sort(function (a, b) { return (a.sec - b.sec) || (b.dist - a.dist); });
-        return out;
+        // 短程带：3–6km、已经走过 45% 目标时长的单线站，带内按距离×剩余时间排序。独立名额，
+        // 不参与远端排序，避免把芦恒路挤出名单；宝安公路就是这一带接出宝山32路。
+        var nearCap = metroProbeCap ? TP_METRO_PROBE_NEAR_CAP : 0;
+        if (nearCap) Object.keys(nodes).forEach(function (k) {
+            if (!valid(k)) return;
+            var n = nodes[k], d = tpDist(origin, [n.lng, n.lat]);
+            if (d < TP_METRO_PROBE_NEAR_MIN_M || d >= TP_METRO_PROBE_NEAR_MAX_M) return;
+            if (n.best < targetSec * TP_METRO_PROBE_NEAR_MIN_RATIO) return;
+            var gk = stationGroupKey('metro', n.name);
+            if (seenFar[gk] || seenNear[gk]) return;
+            seenNear[gk] = 1;
+            near.push({ key: k, sec: n.best, dist: d, radius: probeRadius(n),
+                score: d * (targetSec - n.best), band: 'near' });
+        });
+        far.sort(function (a, b) { return (a.sec - b.sec) || (b.dist - a.dist); });
+        // 短程带内部按「离起点多远 × 还剩多少时间」降序：两样都大的站才最可能接出
+        // 新的横向线。这个排序只作用于独立名额，不参与远端带的芦恒路选择。
+        near.sort(function (a, b) { return (b.score - a.score) || (a.sec - b.sec); });
+        var chosen = far.slice(0, metroProbeCap).concat(near.slice(0, nearCap));
+        metroProbeCandidatesDebug = chosen.map(function (c) {
+            return { n: nodes[c.key] && nodes[c.key].name, min: Math.round(c.sec / 60),
+                d: Math.round(c.dist), score: c.score ? Math.round(c.score / 1000) : 0,
+                band: c.band, r: c.radius };
+        });
+        return chosen;
     }
 
-    /* 把探测到的同名公交站并回线网：registerNode 会与既有同名站（200m 内）合并，
+    /* 地铁站自己的 buslines 是轨道线（芦恒路→地铁8号线），并入公交节点会造出假站。 */
+    function probeBusLines(names) {
+        var out = [];
+        (names || []).forEach(function (ln) {
+            if (!ln) return;
+            var cls = tpSpeedClassFor(cityKey, 'BUS', ln);
+            if (cls === 'SUBWAY' || cls === 'REGIONAL' || cls === 'MAGLEV') return;
+            if (out.indexOf(ln) < 0) out.push(ln);
+        });
+        return out;
+    }
+    function probeStop(x, n, radius, out) {
+        if (!x || !x.location) return;
+        if (tpDist([n.lng, n.lat], [x.location.lng, x.location.lat]) > radius) return;
+        var lines = probeBusLines(x.buslines ? (x.buslines || []).map(function (b) { return b && b.name; }) : poiLineNames(x));
+        if (!lines.length) return;
+        out.push([
+            String(x.name || '').replace(/[（(]公交站[)）]$/, ''),
+            x.location.lng, x.location.lat, lines.slice(0, 12)
+        ]);
+    }
+    /* StationSearch 与 PlaceSearch 会返回同一个站；不去掉重会让站数虚高，
+     * 也让「被几站共挂」的线路排序被单站重复计数带偏。 */
+    function dedupeProbeStops(stops) {
+        var seen = {}, out = [];
+        (stops || []).forEach(function (x) {
+            if (!x || !isFinite(x[1]) || !isFinite(x[2])) return;
+            var k = String(x[0] || '') + '|' + x[1].toFixed(5) + '|' + x[2].toFixed(5);
+            if (seen[k]) return;
+            seen[k] = 1;
+            out.push(x);
+        });
+        return out;
+    }
+    /* 探测名额只有 2 条线路时，不能按站名顺序把定制线（DZ…）先吃掉：
+     * 真正延伸可达范围的通常是被多个相邻站共挂的接驳线（宝安公路一带的宝山32路）。
+     * 按「挂接 Probe 站数」降序挑线路，同数时沿用原顺序。 */
+    function probeLineUse(stops) {
+        var use = {};
+        (stops || []).forEach(function (x) {
+            var inStop = {};
+            (x[3] || []).forEach(function (ln) {
+                var q = lineQuery('bus', ln);
+                if (!q || inStop[q]) return;
+                inStop[q] = 1;
+                use[q] = (use[q] || 0) + 1;
+            });
+        });
+        return use;
+    }
+    function rankProbeLines(fresh, use) {
+        return (fresh || []).slice().sort(function (a, b) { return (use[b] || 0) - (use[a] || 0); });
+    }
+
+    /* 把探测到的公交站并回线网：registerNode 会与既有同名站（200m 内）合并，
      * 对向站/枢纽站的线路因此并到同一节点；只并线路，不把站点标成 areaTried，
      * 后续仍可被公交补查看作未查站点。返回本次新出现、还没加载的线路。 */
-    function applyProbeStops(center, stops) {
+    function applyProbeStops(center, radius, stops) {
         var fresh = [];
         (stops || []).forEach(function (x) {
             var nm = String((x && x[0]) || '');
             var lng = Number(x && x[1]), lat = Number(x && x[2]);
             if (!nm || !isFinite(lng) || !isFinite(lat)) return;
-            if (tpDist([center.lng, center.lat], [lng, lat]) > TP_METRO_PROBE_RADIUS) return;
+            if (tpDist([center.lng, center.lat], [lng, lat]) > radius) return;
             var node = registerNode('bus', nm, lng, lat);
             if (!node) return;
             (x[3] || []).forEach(function (ln) {
@@ -1989,7 +2076,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     }
 
     /* 探测带出的新线路：与导航补线同口径，独立小名额，不受 busCap 限制。
-     * 每次探测只加载前两条（buslines 顺序就是线路重要度），避免一个枢纽站
+     * 每次探测只加载前两条（按共挂站数排过序），避免一个枢纽站
      * 把整轮名额占满，后面的站再也补不到线。 */
     function loadProbeLines(list, cb) {
         var i = 0, loaded = 0;
@@ -2021,27 +2108,70 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         if (!metroProbeCap || !searchCity) { cb(); return; }
         var cands = metroProbeCandidates();
         if (!cands.length) { cb(); return; }
-        estMax = Math.max(estMax, calls + Math.min(cands.length, metroProbeCap) + 2);
-        var i = 0, tries = 0;
+        estMax = Math.max(estMax, calls + cands.length * 2 + 2);
+        var i = 0;
+        /* 按坐标补搜周边公交站：名字里没有地铁站名、address 却写着接驳线的站只有这条通道
+         * 能拿到。满页才翻第 2 页，不满页不额外花请求。 */
+        function nearby(c, stops, done) {
+            if (!AMap.PlaceSearch) { done(stops); return; }
+            var page = 1, paged = false;
+            function ask() {
+                metroProbeUsed++;
+                calls++;
+                report('补查地铁站周边');
+                var ps = new AMap.PlaceSearch({
+                    city: searchCity, type: '150700', pageSize: TP_AREA_PAGE,
+                    pageIndex: page, extensions: 'all'
+                });
+                amapRequest('周边站点', {
+                    run: function (c2) { ps.searchNearBy('', [c.node.lng, c.node.lat], c.radius, c2); },
+                    isSuccess: function (s, r) { return s === 'complete' && !!(r && r.poiList && r.poiList.pois); },
+                    onDone: function (st, r) {
+                        if (aborted()) { terminate(true); return; }
+                        var pois = (st === 'success' && r && r.poiList) ? [].concat(r.poiList.pois || []) : [];
+                        pois.forEach(function (p) { probeStop(p, c.node, c.radius, stops); });
+                        if (pois.length >= TP_AREA_PAGE && !paged && page === 1) {
+                            paged = true; page = 2; ask(); return;
+                        }
+                        done(stops);
+                    }
+                });
+            }
+            ask();
+        }
+        function finish(c, stops) {
+            stops = dedupeProbeStops(stops);
+            /* 单站线路少的先吸收：换乘枢纽的十几条线往往已在网，先吸收会把
+             * 线路加载名额占满，真正缺失的那条横向线反而轮不到。 */
+            stops.sort(function (a, b) { return a[3].length - b[3].length; });
+            if (!stops.length) { next(); return; }
+            tpProbeCachePut(cityKey, c.nm, c.lng, c.lat, c.radius, stops);
+            metroProbeStopN += stops.length;
+            var use = probeLineUse(stops);
+            var fresh = rankProbeLines(applyProbeStops(c.node, c.radius, stops), use);
+            if (fresh.length) loadProbeLines(fresh, next); else next();
+        }
         function next() {
             if (aborted()) { terminate(true); return; }
-            if (i >= cands.length || tries >= metroProbeCap) { cb(); return; }
-            var n = nodes[cands[i++].key];
+            if (i >= cands.length) { cb(); return; }
+            var cand = cands[i++], n = nodes[cand.key];
             if (!n) { next(); return; }
-            tries++;
-            var cached = cityKey ? tpProbeCacheGet(cityKey, n.name, n.lng, n.lat) : null;
+            var c = { node: n, nm: n.name, lng: n.lng, lat: n.lat, radius: cand.radius };
+            var cached = cityKey ? tpProbeCacheGet(cityKey, c.nm, c.lng, c.lat, c.radius) : null;
             if (cached) {
                 metroProbeCacheHits++;
                 metroProbeStopN += cached.length;
-                var fresh0 = applyProbeStops(n, cached);
+                var use0 = probeLineUse(cached);
+                var fresh0 = rankProbeLines(applyProbeStops(n, c.radius, cached), use0);
                 if (fresh0.length) loadProbeLines(fresh0, next); else next();
                 return;
             }
+            var stops = [];
             // 插件没加载（旧页面）时静默跳过，不能把整圈卡住
-            if (!AMap.StationSearch) { next(); return; }
+            if (!AMap.StationSearch) { nearby(c, stops, function () { finish(c, stops); }); return; }
             metroProbeUsed++;
             calls++;
-            metroProbePicked.push(n.name + '/' + Math.round(n.best / 60) + 'min');
+            metroProbePicked.push(n.name + '/' + Math.round(n.best / 60) + 'min/r' + c.radius + '/' + cand.band);
             report('补查公交站名');
             var ss = new AMap.StationSearch({ city: searchCity, pageSize: 50, pageIndex: 1 });
             amapRequest('公交站名', {
@@ -2050,33 +2180,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 onDone: function (st, r) {
                     if (aborted()) { terminate(true); return; }
                     var arr = (st === 'success' && r && r.stationInfo) ? [].concat(r.stationInfo) : [];
-                    var stops = [];
-                    arr.forEach(function (x) {
-                        if (!x || !x.location) return;
-                        if (tpDist([n.lng, n.lat], [x.location.lng, x.location.lat]) > TP_METRO_PROBE_RADIUS) return;
-                        var lines = [];
-                        (x.buslines || []).forEach(function (b) {
-                            var ln = b && b.name;
-                            if (!ln) return;
-                            // 地铁站自己的 buslines 是轨道线（芦恒路→地铁8号线），并入公交节点会造出假站
-                            var cls = tpSpeedClassFor(cityKey, 'BUS', ln);
-                            if (cls === 'SUBWAY' || cls === 'REGIONAL' || cls === 'MAGLEV') return;
-                            lines.push(ln);
-                        });
-                        if (!lines.length) return;
-                        stops.push([
-                            String(x.name || '').replace(/[（(]公交站[)）]$/, ''),
-                            x.location.lng, x.location.lat, lines.slice(0, 12)
-                        ]);
-                    });
-                    /* 单站线路少的先吸收：换乘枢纽的十几条线往往已在网，先吸收会把
-                     * 线路加载名额占满，真正缺失的那条横向线反而轮不到。 */
-                    stops.sort(function (a, b) { return a[3].length - b[3].length; });
-                    if (!stops.length) { next(); return; }
-                    tpProbeCachePut(cityKey, n.name, n.lng, n.lat, stops);
-                    metroProbeStopN += stops.length;
-                    var fresh = applyProbeStops(n, stops);
-                    if (fresh.length) loadProbeLines(fresh, next); else next();
+                    arr.forEach(function (x) { probeStop(x, n, c.radius, stops); });
+                    nearby(c, stops, function () { finish(c, stops); });
                 }
             });
         }
