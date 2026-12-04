@@ -892,7 +892,7 @@ function clearStationResult() {
 }
 
 function searchNearbyStations() {
-    if (stationRunning || searchRunning || batchRunning || circlePending > 0) { toast('有任务正在进行，请稍候'); return; }
+    if (stationRunning || searchRunning || batchRunning || importRunning || circlePending > 0) { toast('有任务正在进行，请稍候'); return; }
     var companyId = document.getElementById('stationCompany').value;
     var comp = companies[companyId];
     if (!comp) { toast('请先添加起点位置'); return; }

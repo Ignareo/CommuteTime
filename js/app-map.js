@@ -223,9 +223,11 @@ function updatePanelSummary() {
 
 function updateActionStates() {
     var count = Object.keys(communities).length;
-    // 检索/批量与圈构建互斥：共享 #progBar，且新增圈完成时会清空 POI 候选。
+    // 检索/批量/导入/车站与圈构建互斥：共享 #progBar，且新增圈完成时会清空 POI 候选。
     // 但普通圈可以连续添加（互不共享进度条），只有精确圈需要独占按钮。
-    var taskBusy = searchRunning || batchRunning || stationRunning;
+    // pois.js 在本文件之后加载：启动期第一次调用时 importRunning 还未声明，用 typeof 兜底。
+    var importing = typeof importRunning !== 'undefined' && importRunning;
+    var taskBusy = searchRunning || batchRunning || stationRunning || importing;
     var anyBusy = taskBusy || circlePending > 0;
     var busyHint = '有任务正在进行，请稍候';
     var addBtn = document.getElementById('addCircleBtn');
@@ -245,6 +247,15 @@ function updateActionStates() {
     var batchBtn = document.getElementById('batchBtn');
     batchBtn.disabled = !count || anyBusy;
     batchBtn.title = !count ? '请先检索候选地点' : (anyBusy ? busyHint : '');
+    // 导入与其它任务共用进度条：运行期间禁用，别的任务运行期间也不让点
+    var importBtn = document.getElementById('importBtn');
+    importBtn.disabled = anyBusy;
+    importBtn.title = anyBusy ? busyHint : '按名单逐个关键词定位，不受等时圈限制';
+    var importRetryBtn = document.getElementById('importRetryBtn');
+    importRetryBtn.disabled = anyBusy;
+    var clearPoiBtn = document.getElementById('clearPoiBtn');
+    clearPoiBtn.disabled = !count || anyBusy;
+    clearPoiBtn.title = !count ? '暂无候选地点' : (anyBusy ? busyHint : '清空全部候选地点');
     var searchBtn = document.getElementById('searchPoiBtn');
     var hasLoaded = circles.some(function (c) { return c.visible !== false && c.polygons && c.polygons.length; });
     searchBtn.disabled = !hasLoaded || anyBusy;

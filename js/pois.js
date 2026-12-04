@@ -29,7 +29,7 @@ function searchCommunities() {
     // 只检索勾选（显示）的圈；未加载完几何的圈跳过，避免用无效外接矩形检索
     var queue = circles.filter(function (c) { return c.visible !== false && c.polygons && c.polygons.length; });
     if (!queue.length) { toast('请先勾选至少一个已加载的等时圈'); return; }
-    if (searchRunning || batchRunning || circlePending > 0) { toast('有任务正在进行，请稍候'); return; }
+    if (searchRunning || batchRunning || stationRunning || importRunning || circlePending > 0) { toast('有任务正在进行，请稍候'); return; }
     // 按圈的外接矩形检索（调用次数少、不触限流），再用几何关系精确过滤到多边形内（各圈结果取并集）
     var before = Object.keys(communities).length;
     var total = queue.length, doneCount = 0;
@@ -136,13 +136,13 @@ function importCandidates() {
         .map(function (s) { return s.trim(); }).filter(Boolean);
     if (!lines.length) { toast('请先粘贴候选地点清单'); return; }
     if (lines.length > 50) { toast('一次最多导入 50 条'); return; }
-    if (importRunning || searchRunning || batchRunning) { toast('有任务正在进行，请稍候'); return; }
+    if (importRunning || searchRunning || batchRunning || stationRunning || circlePending > 0) { toast('有任务正在进行，请稍候'); return; }
     var items = lines.map(parseImportLine).filter(Boolean);
     if (items.length) runImportItems(items);
 }
 
 function retryFailedImports() {
-    if (importRunning || searchRunning || batchRunning) { toast('有任务正在进行，请稍候'); return; }
+    if (importRunning || searchRunning || batchRunning || stationRunning || circlePending > 0) { toast('有任务正在进行，请稍候'); return; }
     if (importRetryItems.length) runImportItems(importRetryItems.slice());
 }
 
@@ -150,6 +150,7 @@ function runImportItems(items) {
     importRetryItems = [];
     updateImportRetryBtn();
     importRunning = true;
+    updateActionStates();
     var pending = items.slice(), retrying = false, finished = false, aborted = false;
     var total = items.length, done = 0, okCount = 0, cachedCount = 0, failItems = [];
 

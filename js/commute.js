@@ -163,7 +163,7 @@ function openInfo(item) {
 
 function batchCommute() {
     if (batchRunning) { toast('批量计算正在进行，请稍候'); return; }
-    if (searchRunning || circlePending > 0) { toast('有任务正在进行，请稍候'); return; }
+    if (searchRunning || stationRunning || importRunning || circlePending > 0) { toast('有任务正在进行，请稍候'); return; }
     var list = Object.values(communities);
     if (!list.length) { toast('请先检索候选地点'); return; }
     // 交集/差集独占模式下只算显示区域内的候选（省配额，且与列表所见一致）；
