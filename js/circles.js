@@ -18,6 +18,8 @@ function tpAlgoSig() {
     var src = String(buildTransitPreciseRing) + '|' + String(tpMakeHeap) + '|' +
         String(tpSpeedFit) + '|' + String(tpSpeedWaitFor) + '|' + String(tpLineSpeedInfo) + '|' +
         String(tpSpeedInfoFromEntry) + '|' + String(tpSpeedHopSec) + '|' +
+        String(tpLearnLineSpeed) + '|' + String(tpSpeedCacheMedian) + '|' +
+        'speed-isolation-1|cache-isolation-1|' +
         String(tpSpeedDwellSec) + '|' + String(tpSpeedAdjSamples) + '|' +
         String(tpWeightedMedian) + '|' +
         String(tpEntryFitWait) + '|' + String(tpCityWaitPrior) + '|' +
@@ -263,7 +265,9 @@ function onRefreshSelected() {
         var seqBefore = circleSeq;
         addCircleFrom(spec.companyId, spec.mode, old.minutes, false, {
             color: spec.color, precise: spec.precise, dataMode: spec.dataMode,
-            departBucket: old.departBucket, departPin: old.departPin
+            departBucket: old.departBucket, departPin: old.departPin,
+            // 圈自己的步行上限也要随刷新保留，否则 1500m 的旧圈会被悄悄按默认 900m 重算
+            stationWalkMax: old.stationWalkMax
         });
         // 用新分配的 id 精确定位，避免起点缺失导致 addCircleFrom 提前返回时误改别的圈
         var fresh = circles.find(function (c) { return c.id > seqBefore; });

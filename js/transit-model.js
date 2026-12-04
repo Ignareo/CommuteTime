@@ -537,10 +537,11 @@ function tpMakeHeap() {
 }
 
 /* 带配额兜底的 lz-string 缓存（与等时圈几何缓存同一套写法） */
-function tpMakeLzCache(storageKey, maxEntries, ttl, label) {
-    var store = {}, loaded = false, warned = false;
+function tpMakeLzCache(storageKey, maxEntries, ttl, label, initialStore, localOnly) {
+    var store = initialStore ? JSON.parse(JSON.stringify(initialStore)) : {};
+    var loaded = !!initialStore, warned = false;
     function persist() {
-        if (typeof LZString === 'undefined') return;
+        if (localOnly || typeof LZString === 'undefined') return;
         try {
             localStorage.setItem(storageKey, JSON.stringify(store));
         } catch (e) {
@@ -597,6 +598,14 @@ function tpMakeLzCache(storageKey, maxEntries, ttl, label) {
                 while (keys.length > maxEntries) { delete store[keys.shift()]; }
                 persist();
             } catch (e) { /* 压缩失败只影响缓存 */ }
+        },
+        snapshot: function () {
+            if (!loaded) load();
+            return JSON.parse(JSON.stringify(store));
+        },
+        fork: function () {
+            if (!loaded) load();
+            return tpMakeLzCache(storageKey, maxEntries, ttl, label, store, true);
         }
     };
 }
@@ -612,11 +621,12 @@ var TP_METRO_NONE_TTL = 7 * 24 * 3600 * 1000;   // 「该编号确实没有线�
 var tpMetroMax = loadJson(TP_METRO_MAX_KEY, {});
 if (!tpMetroMax || typeof tpMetroMax !== 'object') tpMetroMax = {};
 
-/* ---------- 逐线速度表（导航反算，跨会话复用） ----------
+/* ---------- 逐线速度表（只读基线 + 每圈临时副本） ----------
  * 键 = 城市|速度制式|线路，值 = {v: 口径, s: [[米, 原始秒, 出发时段桶, 区间数], ...], ts}。
  * 存原始样本而非累计值，才能用回归把「候车（加性）」「停站罚时（按站数）」「运行速度
- * （乘性）」分开。区间数由导航段的 via_num+1 得到；样本超过上限时丢最旧的一半，
- * 避免运营图调整后老数据永久霸占。 */
+ * （乘性）」分开。区间数由导航段的 via_num+1 得到；样本超过上限时丢最旧的一半。
+ * tpSpeedCache 是持久化基线，建圈期间只读；每个圈在 tpSpeedActive 上拿一份深拷贝，
+ * 本圈导航学到的样本只进这份临时表，结束即丢弃——一个圈估出的速度永不改变另一个圈。 */
 var TP_SPEED_CACHE_KEY = 'house_tool_transit_line_speed';
 var TP_SPEED_CACHE_MAX = 400;
 var TP_SPEED_CACHE_TTL = 60 * 24 * 3600 * 1000;
@@ -634,6 +644,52 @@ Object.keys(tpSpeedCache).forEach(function (k) {
     }
 });
 var tpSpeedDirty = tpSpeedDropped > 0;
+
+/* 建圈期间的可变上下文：逐线速度与发现类缓存都从只读基线复制一份，
+ * 圈内读写临时副本，结束即丢弃。用计数而不是布尔，避免异常路径多调一次 end
+ * 就把别人的上下文提前释放。 */
+var tpSpeedActive = tpSpeedCache;
+var tpSpeedLocalDepth = 0;
+function tpSpeedClone(src) {
+    var out = {};
+    Object.keys(src || {}).forEach(function (k) {
+        var e = src[k];
+        if (!e) return;
+        out[k] = {
+            v: e.v, ts: e.ts,
+            s: Array.isArray(e.s) ? e.s.map(function (x) { return x.slice ? x.slice() : x; }) : []
+        };
+    });
+    return out;
+}
+function tpSpeedBeginCircle() {
+    if (tpSpeedLocalDepth++ > 0) return;
+    tpSpeedActive = tpSpeedClone(tpSpeedCache);
+    // 发现类缓存同样分叉：一个圈查到的线路/站点/线号上限只在本圈有效，
+    // 否则先刷的圈会让后刷的圈跳过区域检索、命中不同的线路表。
+    tpLineCache = tpLineCacheBase.fork();
+    tpMetroMax = tpClonePlain(tpMetroMaxBase);
+    tpNavCache = tpClonePlain(tpNavCacheBase);
+    tpStopCache = tpClonePlain(tpStopCacheBase);
+    tpProbeCache = tpClonePlain(tpProbeCacheBase);
+    // 城市先验是从速度表算出来的，必须跟着本圈临时表重算；否则第一个圈会
+    // 把按它自己样本算出的先验 memo 下来，后面所有圈都跟着用。
+    tpCityWaitCache = {};
+    tpCityPriorCache = {};
+}
+function tpSpeedEndCircle() {
+    if (!tpSpeedLocalDepth) return;
+    if (--tpSpeedLocalDepth > 0) return;
+    tpSpeedActive = tpSpeedCache;
+    tpLineCache = tpLineCacheBase;
+    tpMetroMax = tpMetroMaxBase;
+    tpNavCache = tpNavCacheBase;
+    tpStopCache = tpStopCacheBase;
+    tpProbeCache = tpProbeCacheBase;
+    tpCityWaitCache = {};
+    tpCityPriorCache = {};
+    tpSpeedDirty = false;   // 本圈学到的样本只在本次建图内有效，不落盘
+}
 
 /* 线路名归一：去掉「地铁/轨道交通」前缀、括号尾巴与空白，换乘规划与 LineSearch
  * 的写法不同（「地铁18号线」vs「18号线」），不归一就永远学不到同一行。
@@ -923,9 +979,9 @@ function tpEntryFitWait(e, cls, bucket) {
 function tpSpeedCacheMedian(cityKey, cls, sample) {
     var pre = cityKey + '|' + cls + '|';
     var vals = [];
-    Object.keys(tpSpeedCache).forEach(function (k) {
+    Object.keys(tpSpeedActive).forEach(function (k) {
         if (k.indexOf(pre) !== 0) return;
-        var v = sample(tpSpeedCache[k]);
+        var v = sample(tpSpeedActive[k]);
         if (v > 0) vals.push(v);
     });
     return vals.length >= 3 ? tpMedian(vals) : 0;
@@ -945,14 +1001,14 @@ function tpCityWaitPrior(cityKey, cls, bucket) {
 function tpLineSpeedInfo(cityKey, mode, name, bucket, type) {
     var ki = tpSpeedKeyInfo(cityKey, mode, name, type);
     if (!ki) return null;
-    return tpSpeedInfoFromEntry(tpSpeedCache[ki.key], ki.cls, bucket,
+    return tpSpeedInfoFromEntry(tpSpeedActive[ki.key], ki.cls, bucket,
         tpCityWaitPrior(cityKey, ki.cls, bucket));
 }
 
 /* 城市级速度先验：冷启动时该城市一条线都还没学到，全体套制式先验（地铁 50、公交 18
  * 运行速度）会让快线偏慢、慢线偏快。速度表里同城同制式其它线路的样本是零请求的先验：
  * 逐线估速度后取中位数（至少 3 条线才可信），没有样本才退回 spec.prior。
- * 只读 tpSpeedCache，不产生任何高德请求。 */
+ * 只读当前速度上下文（圈外基线 / 圈内临时表），不产生任何高德请求。 */
 var tpCityPriorCache = {};
 function tpCitySpeedPrior(cityKey, cls, bucket) {
     if (!cityKey) return 0;
@@ -985,15 +1041,15 @@ function tpLearnLineSpeed(cityKey, mode, name, distM, sec, bucket, type, hops) {
     var v = distM / sec * 3.6;
     if (!(v >= spec.raw[0] && v <= spec.raw[1])) return false;
     var now = Date.now();
-    var e = tpSpeedCache[ki.key];
+    var e = tpSpeedActive[ki.key];
     // 整条过期时先清空样本再收新观测，避免“新样本一到，整批老样本又复活”
     if (!e || e.v !== TP_SPEED_VER || !Array.isArray(e.s)
         || now - (e.ts || 0) > TP_SPEED_CACHE_TTL) {
-        e = tpSpeedCache[ki.key] = { s: [], v: TP_SPEED_VER };
+        e = tpSpeedActive[ki.key] = { s: [], v: TP_SPEED_VER };
     }
     var b = String(bucket || '');
-    // 去重：热缓存回放（replayNav）会把同一批样本反复灌进来；相同 (距离,秒,时段,区间数)
-    // 才是同一观测。过期记录已在上面清空，因此这里不会阻止新观测刷新 TTL。
+    // 同一圈里一条乘车段可能被重复回放，按 (距离,秒,时段,区间数) 去重。
+    // 过期记录已在上面清空，因此这里不会阻止新观测刷新 TTL。
     for (var i = 0; i < e.s.length; i++) {
         if (e.s[i][0] === distM && e.s[i][1] === sec && String(e.s[i][2] || '') === b
             && (Number(e.s[i][3]) || 0) === hp) return true;
@@ -1018,14 +1074,16 @@ function tpTrimByTime(cache, max, timeField, headroom) {
 }
 
 function tpPersistSpeeds() {
-    if (!tpSpeedDirty) return;
+    // 建圈期间的样本只属于本圈临时表，绝不写回基线；否则先刷的圈会把速度
+    // 传给后刷的圈，连续刷新多个圈的结果就和单独刷新不一样。
+    if (tpSpeedLocalDepth || !tpSpeedDirty) return;
     tpSpeedDirty = false;
     tpTrimByTime(tpSpeedCache, TP_SPEED_CACHE_MAX, 'ts', 50);
     saveJson(TP_SPEED_CACHE_KEY, tpSpeedCache);
 }
 
-/* 几何缓存指纹：逐线速度一旦变化（学到了新线路或运营图调整），旧几何就该失效。
- * 只统计该城市的线路，别的城市学到的速度不该把本城的缓存顶掉。 */
+/* 几何缓存指纹：只读持久化基线。建圈期间学到的逐圈样本不进签名，
+ * 因为同一份基线 + 同一份圈参数必然得到同一份几何；只统计该城市的线路。 */
 function tpSpeedSig(city) {
     var pre = String(city || '').replace(/市$/, '').trim();
     var h = 0, n = 0, now = Date.now();
@@ -1295,8 +1353,8 @@ function navHit(e, want) {
 }
 /* mo 存本次采信方案的构成（1 全程轨道 / 2 全程公交 / 0 混合）；b = 各构成的最快门到门秒
  * （索引 0/1/2，缺失为 null），跨圈复用它；q = 写入时的圈类型，pl 为策略（LT/NS）。
- * v = 逐线速度样本 [线路名, 模式, 距离, 秒, 类型, 区间数]，m = 目标站的方案内到达时刻，
- * w = 最后一段步行。
+ * m = 目标站的方案内到达时刻，w = 最后一段步行。速度样本不再写进导航缓存：
+ * 那份样本属于写缓存的圈，回放给别的圈就等于跨圈传染速度，故只在本次建图内有效。
  * m 属于「当时采信的那套方案」，跨圈命中时不回放（构成不同，下车时刻不可比）；w 与构成无关。
  * 合并写：同一站可能先被综合圈查过（b 有轨道/混合）、再被公交圈查过（只有纯公交），
  * 后一次不能把前一次已经证实的时间冲掉。 */
@@ -1323,8 +1381,7 @@ function tpNavPut(key, sec, kind, extra) {
     // 任一来源是 LEAST_TIME，b 里就含「最快怎么走」，综合圈因此可以复用
     if (extra.p === 'LT' || (old && old.pl === 'LT')) e.pl = 'LT';
     else if (extra.p) e.pl = extra.p;
-    if (extra.v && extra.v.length) e.v = extra.v;
-    else if (old && old.v) e.v = old.v;
+    // 不再继承/写入 v（逐线速度样本）：那属于原圈，跨圈回放会传染速度
     // m 只跟「同一圈类型」的旧值继承：q 一变说明采信的是另一套方案，旧 m 不再可比。
     // 无解写入没有新方案，保留旧 m 才与保留下来的 mo/q 成对。
     var sameQ = !!(old && old.q && old.q === qNow);
@@ -1345,7 +1402,7 @@ function tpNavPut(key, sec, kind, extra) {
     if (Object.keys(nq).length) e.nq = nq;
     tpNavCache[key] = e;
     tpTrimByTime(tpNavCache, TP_NAV_CACHE_MAX, 't', 100);
-    saveJson(TP_NAV_CACHE_KEY, tpNavCache);
+    if (!tpSpeedLocalDepth) saveJson(TP_NAV_CACHE_KEY, tpNavCache);
 }
 /* 旧键带圈类型（6 段），新键已去掉：升级时按去 mode 合并，并把旧 s 落进对应构成，
  * 免得同一片区把已经查过的站全部重花一遍配额。 */
@@ -1365,7 +1422,7 @@ function tpNavPut(key, sec, kind, extra) {
         tpNavCache[nk] = {
             s: old.s, t: old.t, mo: mo, q: parts[3],
             pl: parts[3] === 'BUS' ? 'NS' : 'LT', b: b,
-            v: old.v, m: old.m, w: old.w
+            m: old.m, w: old.w
         };
     });
     if (changed) saveJson(TP_NAV_CACHE_KEY, tpNavCache);
@@ -1393,7 +1450,7 @@ function tpStopCachePut(cityKey, kind, name, lng, lat, lines) {
         t: Date.now(), lng: lng, lat: lat, lines: lines.slice(0, 40)
     };
     tpTrimByTime(tpStopCache, TP_STOP_CACHE_MAX, 't', 100);
-    saveJson(TP_STOP_CACHE_KEY, tpStopCache);
+    if (!tpSpeedLocalDepth) saveJson(TP_STOP_CACHE_KEY, tpStopCache);
 }
 
 /* 地铁站名探测缓存：{城市|站名: {t, lng, lat, rad, stops:[[站名,lng,lat,[线路]],…]}}。
@@ -1404,6 +1461,16 @@ var TP_PROBE_CACHE_MAX = 400;
 var TP_PROBE_CACHE_TTL = 30 * 24 * 3600 * 1000;
 var tpProbeCache = loadJson(TP_PROBE_CACHE_KEY, {});
 if (!tpProbeCache || typeof tpProbeCache !== 'object') tpProbeCache = {};
+
+/* 发现类缓存的只读基线：线路站序、线号上限、导航、站点线路表、地铁站探测。
+ * 与逐线速度同理，建圈时都拿一份临时副本，圈内新发现不写回基线，
+ * 保证连续刷新多个圈与单独刷新看到同一份起点。 */
+var tpLineCacheBase = tpLineCache;
+var tpMetroMaxBase = tpMetroMax;
+var tpNavCacheBase = tpNavCache;
+var tpStopCacheBase = tpStopCache;
+var tpProbeCacheBase = tpProbeCache;
+function tpClonePlain(o) { return JSON.parse(JSON.stringify(o || {})); }
 
 function tpProbeCacheKey(cityKey, name) {
     return 'v2|' + String(cityKey || '') + '|' + tpNoSpace(name);
@@ -1421,7 +1488,7 @@ function tpProbeCachePut(cityKey, name, lng, lat, radius, stops) {
         t: Date.now(), lng: lng, lat: lat, rad: radius, stops: stops.slice(0, 100)
     };
     tpTrimByTime(tpProbeCache, TP_PROBE_CACHE_MAX, 't', 50);
-    saveJson(TP_PROBE_CACHE_KEY, tpProbeCache);
+    if (!tpSpeedLocalDepth) saveJson(TP_PROBE_CACHE_KEY, tpProbeCache);
 }
 
 /* ---------- 几何：可达站步行盘栅格化后 marching squares 合并 ----------

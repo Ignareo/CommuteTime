@@ -1,6 +1,8 @@
 /* 主流程：附近站点 → 逐站松弛（线路表未知时补检索）→ 几何。
  * onDone(polygons, cancelled, errorMsg, stats) */
 function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) {
+    // 每个圈只在本圈临时速度表上学样本；失败/取消也由 terminate 释放，绝不写回基线
+    tpSpeedBeginCircle();
     var origin = [comp.lnglat.lng, comp.lnglat.lat];
     var want = mode;
     var targetSec = minutes * 60;
@@ -130,6 +132,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 BUS: Math.round(tpCitySpeedPrior(cityKey, 'BUS', departBucket) * 10) / 10,
                 EXPRESSBUS: Math.round(tpCitySpeedPrior(cityKey, 'EXPRESSBUS', departBucket) * 10) / 10
             },
+            // 逐圈速度隔离自检：isolated=true 表示本次建图只读写临时表
+            speedCtx: { isolated: tpSpeedLocalDepth > 0, lines: Object.keys(tpSpeedActive).length },
             nav: {
                 calls: navCalls, hits: navHits, anchors: navAnchors, learnedLines: learnedLines,
                 speedRefresh: learnedRefresh,
@@ -173,7 +177,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     function terminate(cancelled, msg, stats) {
         if (finished) return;
         finished = true;
-        tpPersistSpeeds();            // 中途取消也要把已学到的逐线速度留下来
+        tpPersistSpeeds();            // 圈外调用才可能落盘；本圈样本到此作废
+        tpSpeedEndCircle();
         if (cancelled) { onDone(null, true); return; }
         debugInfo({ error: msg || '' });
         onDone(null, false, msg, stats);
@@ -1007,8 +1012,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
      * 回归时扣掉每站罚时，留下的斜率才是运行速度。via_num 是高德已返回的字段，
      * 不额外花请求；取不到就跳过这条样本，避免把含停站均速当成运行速度。
      * 模式判定与建图共用 navSegModeKey / tpRailName，并把当前出发时段桶一起存入样本，
-     * 供候车按时段估计；火车/步行/出租车不参与逐线学习。 */
-    function navLearn(plan, sink) {
+     * 供候车按时段估计；火车/步行/出租车不参与逐线学习。样本只落本圈临时表。 */
+    function navLearn(plan) {
         (plan.segments || []).forEach(function (sg) {
             var lines = navSegLines(sg);
             if (!lines.length) return;
@@ -1034,11 +1039,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                     hops = (isFinite(bn) && bn >= 0) ? bn + 1 : 0;
                 }
                 if (!hops) return;
-                if (tpLearnLineSpeed(cityKey, mode, nm, dist, sec, departBucket, bl.type, hops)) {
-                    learnedLines++;
-                    // 命中缓存的条目也要能回放这批样本，否则热缓存场景每次建圈都重学
-                    if (sink && sink.length < 12) sink.push([nm, mode, dist, sec, bl.type || '', hops]);
-                }
+                // 只写本圈临时速度表：同样本不会外泄给下一个圈
+                if (tpLearnLineSpeed(cityKey, mode, nm, dist, sec, departBucket, bl.type, hops)) learnedLines++;
             });
         });
     }
@@ -1189,7 +1191,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 if (st !== 'success' || !r || !r.plans || !r.plans.length) {
                     // 只有 empty（接口确认无数据）才记负缓存；error（配额/网络）不能记，
                     // 否则一次临时失败会让这个站半天内不再重试
-                    cb(null, 0, null, Infinity, 0, { q: want, p: policyTag, noSol: st === 'empty' });
+                    cb(null, 0, Infinity, 0, { q: want, p: policyTag, noSol: st === 'empty' });
                     return;
                 }
                 // 高德一次会给多套方案，第一套未必真的最快（尤其混了公交时）。同一份响应里
@@ -1197,7 +1199,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 // b 按构成记下每类的最快时间：命中缓存的另一个圈类型（如地铁圈↔综合圈）
                 // 只需要这份数据，不必为同一站再花一次请求。
                 var bestSec = Infinity, bestKind = 0, bestPlan = null;
-                var samples = [], b = [null, null, null], rejected = 0;
+                var b = [null, null, null], rejected = 0;
                 r.plans.forEach(function (p) {
                     var sec = Number(p.time);
                     if (!isFinite(sec) || sec <= 0) return;
@@ -1211,7 +1213,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                     if (bOk && (!(b[kind] > 0) || sec < b[kind])) b[kind] = sec;
                     if (!usable) rejected++;
                     if (usable && sec < bestSec) { bestSec = sec; bestKind = kind; bestPlan = p; }
-                    navLearn(p, samples);
+                    navLearn(p);
                     navNoteLines(p);
                 });
                 if (bestSec === Infinity) {
@@ -1219,7 +1221,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                     /* 有响应但没有符合本圈构成的方案：不能写 12h 负缓存——换乘构成随
                      * 时段变化（纯地铁圈某次只回混乘，另一时段可能就有全程轨道），写死
                      * 会让这个站半天内彻底不复核。只有接口确认无方案（empty）才记 nq。 */
-                    cb(null, 0, samples, Infinity, 0, { b: b, q: want, p: policyTag, noSol: false });
+                    cb(null, 0, Infinity, 0, { b: b, q: want, p: policyTag, noSol: false });
                     return;
                 }
                 var mid = navPlanStops(bestPlan, node.key);
@@ -1227,7 +1229,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 // 外推接驳系数时必须扣掉，否则「真实接驳」里混着最后步行，比值系统性偏大。
                 var tail = (isFinite(mid) && mid > 0) ? Math.max(0, Number(bestPlan.time) - mid) : 0;
                 navNoteWalk(bestPlan);
-                cb(bestSec, bestKind, samples, mid, tail, { b: b, q: want, p: policyTag });
+                cb(bestSec, bestKind, mid, tail, { b: b, q: want, p: policyTag });
             }
         });
     }
@@ -1364,35 +1366,14 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         return { main: cal.concat(boundaryCal, picked), far: far };
     }
 
-    /* 旧导航缓存样本没有区间数（v5 之前的 v 数组只有 5 项）：按该线平均站间距估算，
-     * 让热缓存样本也能参与新口径回归。站序缓存缺失时返回 0，宁可不学。 */
-    function estNavHops(nm, mode, distM) {
-        var q = lineQuery(mode === 'SUBWAY' ? 'metro' : 'bus', nm);
-        var hit = q ? tpLineCache.get(cityKey + '|' + q) : null;
-        if (!hit || !hit.length) return 0;
-        var stops = (hit[0] && hit[0].s) || [];
-        if (stops.length < 2) return 0;
-        var total = 0;
-        for (var i = 1; i < stops.length; i++) {
-            total += tpDist([stops[i - 1][1], stops[i - 1][2]], [stops[i][1], stops[i][2]]);
-        }
-        var avg = total / (stops.length - 1);
-        if (!(avg > 150)) return 0;
-        return Math.max(1, Math.round(distM / avg));
-    }
-
-    /* 缓存命中不是「只剩一个时间」：当初花请求换来的逐线速度样本和方案内锚点一起回放，
-     * 否则热缓存场景每建一次圈都要重新花校准样本去学同样的东西。
+    /* 导航缓存只回放「时间证据」，不再回放 v（逐线速度样本）：那份样本属于当初
+     * 写缓存的那个圈，回放给另一个圈就等于把 A 的速度传给 B。最新鲜的速度只从
+     * 本圈这次 navSearch 的乘车段学习，写进本圈临时表。
      * w（最后一段步行）与方案构成无关——都是下车后走到目标，跨圈照常回放：nearMiss
      * 外推接驳要扣掉它，缺了会让「真实接驳」系统性偏大；m 是「该方案途经此站的时刻」，
      * 混合方案的下车时刻对纯地铁圈不可比，只在同圈类型时当 navMid 回放。 */
     function replayNav(e, node) {
         if (!e) return;
-        (e.v || []).forEach(function (x) {
-            var hops = Number(x[5]);
-            if (!(hops >= 1)) hops = estNavHops(x[0], x[1], x[2]);
-            if (tpLearnLineSpeed(cityKey, x[1], x[0], x[2], x[3], departBucket, x[4], hops)) learnedLines++;
-        });
         if (isFinite(e.w) && e.w > 0) node.navTail = e.w;
         if (e.q === want && isFinite(e.m) && (!isFinite(node.navMid) || e.m < node.navMid)) node.navMid = e.m;
     }
@@ -1497,7 +1478,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             calls++;
             report('导航复核');
             (function (n0, key0) {
-                navSearch(n0, function (sec, kind, samples, mid, tail, info) {
+                navSearch(n0, function (sec, kind, mid, tail, info) {
                     if (aborted()) { terminate(true); return; }
                     info = info || {};
                     if (sec) {
@@ -1507,7 +1488,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                         if (tail > 0) n0.navTail = tail;
                         n0.navTailUsable = true;
                         tpNavPut(key0, sec, kind | 0, {
-                            v: samples, m: mid, w: tail, b: info.b, q: info.q, p: info.p
+                            m: mid, w: tail, b: info.b, q: info.q, p: info.p
                         });
                     } else if (info.noSol) {
                         // 确认「本圈构成没有方案」：写短 TTL 负缓存，半天内不再重花配额
@@ -2270,7 +2251,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         if (!(e.n > 0)) return;
         e.more = !!truncated;
         if (grew || !e.t) e.t = Date.now();
-        saveJson(TP_METRO_MAX_KEY, tpMetroMax);
+        if (!tpSpeedLocalDepth) saveJson(TP_METRO_MAX_KEY, tpMetroMax);
     }
     /* 专名线路是否已作为某个变体进网：LineSearch 的模糊匹配会顺带带回同族线路
      * （查「港岛线」返回南港岛线、查「有轨电车蓉2号线」返回支线、查「佛山2号线」
@@ -2507,6 +2488,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             })
         });
         tpPersistSpeeds();
+        tpSpeedEndCircle();
         finished = true;
         onDone(polys, false, null, {
             lines: routeCount, stations: stList.length, calls: calls, nav: navCalls
