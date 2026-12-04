@@ -37,7 +37,8 @@ function tpAlgoSig() {
         TP_MAX_NAV_LINES + '|' + TP_MAX_BUS_AREA + '|' + TP_BUS_AREA_RATIO + '|' + TP_BUS_AREA_RADIUS + '|' +
         TP_MAX_METRO_PROBE + '|' + TP_METRO_PROBE_MIN_M + '|' + TP_METRO_PROBE_NEAR_MIN_M + '|' +
         TP_METRO_PROBE_NEAR_MAX_M + '|' + TP_METRO_PROBE_NEAR_CAP + '|' + TP_METRO_PROBE_NEAR_MIN_RATIO + '|' +
-        TP_METRO_PROBE_MIN_RADIUS + '|' + TP_MAX_PROBE_LINES + '|' +
+        TP_METRO_PROBE_MID_MIN_M + '|' + TP_METRO_PROBE_MID_MAX_M + '|' + TP_METRO_PROBE_MID_CAP + '|' +
+        TP_METRO_PROBE_MIN_RADIUS + '|' + TP_MAX_PROBE_LINES + '|' + TP_PROBE_SCREEN + '|' +
         TP_NAV_REFINE_HUB_MAX + '|' + TP_NAV_MID_REFINE_MAX + '|' + TP_NAV_UNCAL_REFINE_MAX + '|' +
         TP_NAV_EDGE_AUDIT_MAX + '|' + TP_NAV_EDGE_AUDIT_NEAR + '|' +
         TP_MAX_AREA + '|' + TP_MAX_AREA_METRO + '|' + TP_AREA_RADIUS + '|' +

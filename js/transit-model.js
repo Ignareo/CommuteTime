@@ -465,21 +465,32 @@ var TP_BUS_AREA_RADIUS = 1000;
  * 不占 PlaceSearch 区域检索额度，也不受 areaTried 影响。
  * 单线地铁站没有远端换乘补查（ln≥2）覆盖。远端仍按原规则取「离起点 ≥8km、模型 ≤ 目标」
  * 里最早到的 10 个——试过把 3–8km 混进同一张名单，都会挤掉芦恒路（闵行12路的接入点）、
- * 让沁兰园退回圈外。故短程带另设 4 个名额：3–6km、已消耗 45% 以上目标时长的单线站，
- * 带内按「距离 × 剩余时间」降序取，补进宝安公路这类 5.5km 的接驳线接入点而不占远端名额
- * （放宽到 8km 会先挑同济大学/赤峰路/富锦路/大柏树这些 6.8–7.5km 站，宝安公路排第 7）。
+ * 让沁兰园退回圈外。故内圈另设两档独立名额，与远端带接续成 3–6 / 6–8 / ≥8km 三段：
+ * 3–6km 短程带 4 个、已消耗 45% 以上目标时长（宝安公路这类 5.5km 的接驳线接入点）；
+ * 6–8km 中环带 3 个、不限时间——实测凌兆新村 7.75km/21 分钟是 8 号线换 873 路过江的
+ * 接入点，旧口径两档都不收，873 路整条线进不了网、华泾四村漏出圈。两档都按
+ * 「距离 × 剩余时间」降序取，互不挤占；中环带不能并回短程带，8km 会先挑同济大学/
+ * 赤峰路/富锦路/大柏树这些 6.8–7.5km 站，宝安公路会被挤到第 7。
  * 探测半径与该站剩余时间、下车后步行上限联动：min(stationWalkMax, 剩余时间×配速/绕行)，
  * 不另设上限，只留一个下限避免剩余时间极少时只搜到脚下。 */
 var TP_MAX_METRO_PROBE = 10;                     // 远端站名探测次数上限（不占区域检索预算）
 var TP_METRO_PROBE_MIN_M = 8000;                 // 远端带下限
-var TP_METRO_PROBE_NEAR_MIN_M = 3000;            // 短程带下限（与远端带之间留出内圈）
-var TP_METRO_PROBE_NEAR_MAX_M = 6000;            // 短程带上限，避免 6.8km 以上站吃掉名额
+var TP_METRO_PROBE_NEAR_MIN_M = 3000;            // 短程带下限（3km 内由起点附近/区域检索覆盖）
+var TP_METRO_PROBE_NEAR_MAX_M = 6000;            // 短程带上限，与中环带下限接续
 var TP_METRO_PROBE_NEAR_CAP = 4;                 // 短程带独立名额，不能挤掉远端站
 var TP_METRO_PROBE_NEAR_MIN_RATIO = 0.45;        // 短程带只探已经走过 45% 目标时长的站
+var TP_METRO_PROBE_MID_MIN_M = 6000;             // 中环带下限（与短程带上限接续）
+var TP_METRO_PROBE_MID_MAX_M = 8000;             // 中环带上限（与远端带下限接续）
+var TP_METRO_PROBE_MID_CAP = 3;                  // 中环带独立名额
 var TP_METRO_PROBE_MIN_RADIUS = 300;             // 探测半径下限
-/* 每条探测最多加载 2 条新线：一个接驳站常挂 6~10 条线，全量加载会把后面的站挤出名额，
- * 真正缺失的横向线（浦星公路芦恒路 buslines 的首条就是闵行12路）反而轮不到。 */
+/* 每条探测最多加载 2 条新线：一个接驳站常挂 6~10 条线，全量加载会把后面的站挤出名额。
+ * 但「加载哪 2 条」不能只看探测盘里的站数：绕枢纽的接驳环线在 900m 内有六七个站，
+ * 跨区长线往往只有两三个站，按站数排永远排后面（芦恒路实测：1122路/浦东37路各 6 站、
+ * 跨江的闵行12路 5 站，闵行12路被挤掉，沁兰园漏出圈）。故先按站数取前 TP_PROBE_SCREEN
+ * 条查站序，再按「站序里离探测中心最远站」挑 2 条。预查只花线路检索（LineSearch），
+ * 不增加「搜索周边」（PlaceSearch.searchNearBy）的调用。 */
 var TP_MAX_PROBE_LINES = 2;
+var TP_PROBE_SCREEN = 6;                         // 每站最多预查站序的候选线路数（只花 LineSearch）
 // 下车后步行盘半径上限：默认 900m，可由 config.yaml 的 station_walk_max_m 调整，
 // 但不得超过硬上限（几何栅格/圈面积会随半径平方增长，过大既失真又拖慢 marching squares）
 var TP_STATION_RADIUS_HARD_MAX = 2000;
@@ -1453,9 +1464,11 @@ function tpStopCachePut(cityKey, kind, name, lng, lat, lines) {
     if (!tpSpeedLocalDepth) saveJson(TP_STOP_CACHE_KEY, tpStopCache);
 }
 
-/* 地铁站名探测缓存：{城市|站名: {t, lng, lat, rad, stops:[[站名,lng,lat,[线路]],…]}}。
+/* 地铁站名探测缓存：{城市|站名: {t, lng, lat, rad, stops:[[站名,lng,lat,[线路],来源],…]}}。
  * 命中时只把站点并回线网，不再发请求；坐标校验避免外区同名站串用，半径校验避免
- * 旧的小半径结果冒充新半径（探测半径随剩余时间/步行上限变化）。v2 前缀让旧缓存自然失效。 */
+ * 旧的小半径结果冒充新半径（探测半径随剩余时间/步行上限变化）。来源 's'=站名召回、
+ * 'n'=周边补搜，线路排序要用它（见 loadProbeLines 的 probeLineScore）。v3 前缀让不带
+ * 来源的 v2 缓存自然失效，否则旧条目会按「全部站都一样重」重新排一遍、又让环线抢先。 */
 var TP_PROBE_CACHE_KEY = 'house_tool_transit_probe_cache';
 var TP_PROBE_CACHE_MAX = 400;
 var TP_PROBE_CACHE_TTL = 30 * 24 * 3600 * 1000;
@@ -1473,7 +1486,7 @@ var tpProbeCacheBase = tpProbeCache;
 function tpClonePlain(o) { return JSON.parse(JSON.stringify(o || {})); }
 
 function tpProbeCacheKey(cityKey, name) {
-    return 'v2|' + String(cityKey || '') + '|' + tpNoSpace(name);
+    return 'v3|' + String(cityKey || '') + '|' + tpNoSpace(name);
 }
 function tpProbeCacheGet(cityKey, name, lng, lat, radius) {
     var e = tpProbeCache[tpProbeCacheKey(cityKey, name)];
