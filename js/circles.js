@@ -43,6 +43,7 @@ function tpAlgoSig() {
         TP_NAV_EDGE_AUDIT_MAX + '|' + TP_NAV_EDGE_AUDIT_NEAR + '|' +
         TP_NAV_CACHE_RECHECK_MAX + '|' +
         TP_NAV_BOUNDARY_AUDIT_MAX + '|' +
+        TP_TARGET_GRACE_SEC + '|' + TP_STATION_RADIUS_PAD + '|' + TP_STATION_RADIUS_MIN + '|' +
         TP_MAX_AREA + '|' + TP_MAX_AREA_METRO + '|' + TP_AREA_RADIUS + '|' +
         TP_AREA_RADIUS_SPARSE + '|' + TP_AREA_SPARSE_STATIONS + '|' + TP_METRO_KEYWORD + '|' +
         TP_AREA_DRY_STOP + '|' + TP_AREA_PAGE + '|' +
@@ -458,9 +459,12 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
             endCircleWork(circle);
             progressHide();
             if (cancelled) {
-                removeCircle(circle.id);
+                /* 取消不删条目：把圈留在图上标「待计算」，用户可稍后勾选刷新，
+                 * 避免整段计算白费后还要重新设起点、时长和数据源。 */
+                circle.pendingCompute = true;
+                refreshCircleLabel(circle);
                 if (!skipSave) saveState();
-                toast('已取消');
+                toast('已取消，等时圈已保留为「待计算」');
                 return;
             }
             if (!polys || !polys.length) {

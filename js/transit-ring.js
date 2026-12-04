@@ -2611,7 +2611,9 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             var arr = arrivalOf(n);
             // 同 touch 里的地板：第三轮补查/补线之后才学到的 navMid 没经过第二遍松弛
             if (!trusted && isFinite(n.navMid) && arr < n.navMid) arr = n.navMid;
-            if (!isFinite(arr) || arr > targetSec) return;
+            // 目标时长留 TP_TARGET_GRACE_SEC 余量：高德真实方案 60.1 分钟的站按分钟展示就是
+            // 60，严格 >3600s 会把「显示 60 分钟」的终点站挡在圈外（实测比斯特购物村酒店）。
+            if (!isFinite(arr) || arr > targetSec + TP_TARGET_GRACE_SEC) return;
             // 到站即下车：剩余时间全部折成「从这里出发的步行半径」，不沿用高德的出站步行
             var remain = Math.max(0, targetSec - arr);
             stList.push({
@@ -2619,8 +2621,10 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 lines: Object.keys(n.lines).length, areaTried: n.areaTried, nav: trusted,
                 via: n.via || '', lineCount: n.lineCount || 0, sure: n.sure !== false,
                 navMid: n.navMid,
-                radius: Math.max(TP_STATION_RADIUS_MIN,
-                    Math.min(stationRadius, remain * walkMs / TP_DETOUR))
+                // 半径从站台中心量起，加 TP_STATION_RADIUS_PAD 补出站/上地面的几十米：
+                // 剩余 1~2 分钟时最小半径 120m 会差这几十米，酒店/小区常在圈外。
+                radius: Math.min(stationRadius,
+                    Math.max(TP_STATION_RADIUS_MIN, remain * walkMs / TP_DETOUR) + TP_STATION_RADIUS_PAD)
             });
         });
         if (!stList.length) { terminate(false, '目标时长内没有可达的公交/地铁站点'); return; }
@@ -2648,7 +2652,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             if (!kindAllowed(n.kind) || !isFinite(n.best)) return;
             var trusted = navTrusted(n);
             var arr = arrivalOf(n);
-            if (!isFinite(arr) || arr <= targetSec || arr > targetSec * 1.4) return;
+            if (!isFinite(arr) || arr <= targetSec + TP_TARGET_GRACE_SEC || arr > targetSec * 1.4) return;
             rejected.push({
                 name: n.name,
                 model: Math.round(n.best / 60),

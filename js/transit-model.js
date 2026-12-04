@@ -508,6 +508,14 @@ var TP_PROBE_SCREEN = 6;                         // 每站最多预查站序的�
 var TP_STATION_RADIUS_HARD_MAX = 2000;
 var TP_STATION_RADIUS_MAX = 900;
 var TP_STATION_RADIUS_MIN = 120;
+/* 站点步行盘的两个实测修正：
+ * ① 终点站判定留 30 秒余量——高德真实方案 60.1 分钟、工具按分钟展示为 60，
+ *    严格 >3600s 会把「显示 60 分钟」的站挡在圈外（实测比斯特购物村酒店到
+ *    申迪东路购物村 149m，方案 60.1 分钟）。
+ * ② 步行盘加 40m 出站缓冲：半径从站台中心量起，但人实际从出入口上地面，
+ *    边界站（剩余 1~2 分钟）的 120m 下限会差这几十米，酒店/小区常在圈外。 */
+var TP_TARGET_GRACE_SEC = 30;
+var TP_STATION_RADIUS_PAD = 40;
 var TP_GRID_CELL = 100;
 var TP_GRID_MAX_CELLS = 300000;
 /* 米↔度的近似换算（经纬度以度为单位）：纬向每度约 110540m，经向还要乘 cos(纬度)。 */
