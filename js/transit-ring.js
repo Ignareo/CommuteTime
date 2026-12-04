@@ -800,9 +800,10 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             if (!node.known) {
                 // 只有地铁站值得再查一次线路表（换乘骨架）；公交站只扩已由 POI 给出的线路，
                 // 否则每坐一条公交线就会带出几十个待查站，配额瞬间打满。
-                // 地铁圈连续多次区域检索都没带出新线路，说明线网已饱和，不再花配额确认。
+                // 连续多次区域检索都没带出新线路，说明线网已饱和，不再花配额确认。
+                // 综合圈的区域检索同样只查地铁站（150500），饱和信号与地铁圈一致，一并停止。
                 if (node.kind !== 'metro' || areaUsed >= firstAreaCap || areaCovered(node) ||
-                    (want === 'SUBWAY' && areaDry >= TP_AREA_DRY_STOP)) {
+                    areaDry >= TP_AREA_DRY_STOP) {
                     node.known = true;
                     if (expand(node, item.sec) === false) return;
                     continue;
@@ -1882,8 +1883,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         var i = 0;
         function next() {
             if (aborted()) { terminate(true); return; }
-            while (i < cands.length && areaUsed < areaCap &&
-                !(want === 'SUBWAY' && areaDry >= TP_AREA_DRY_STOP)) {
+            while (i < cands.length && areaUsed < areaCap && areaDry < TP_AREA_DRY_STOP) {
                 var n = nodes[cands[i++].key];
                 if (!n || n.areaTried || areaCovered(n)) continue;
                 remotePicked.push(n.name + '/' + Math.round(n.best / 60));
