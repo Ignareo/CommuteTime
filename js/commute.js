@@ -172,7 +172,12 @@ function batchCommute() {
         list = list.filter(function (item) { return inShownRegion(item.poi.location); });
         if (!list.length) { toast('所显示区域内暂无候选地点'); return; }
     }
-    if (list.length > 80) { toast('候选过多，请先筛选（一次最多批量 80 个）'); list = list.slice(0, 80); }
+    // 与列表同排序，但不套「最长通勤筛选」——未算出的项不该被结果过滤器挡在计算之外
+    list = sortPoiList(list);
+    if (list.length > 80) {
+        toast('候选超过 80 个，本次按当前列表顺序只计算前 80 个');
+        list = list.slice(0, 80);
+    }
     batchRunning = true;
     batchCtrl = { aborted: false };
     updateActionStates();
@@ -268,21 +273,8 @@ function renderPoiRow(item) {
     }
 }
 
-function visiblePoiList() {
-    // 当前列表实际显示的候选：显示区域过滤 + 最长通勤筛选 + 排序（导出与列表共用，所见即所得）
-    var list = Object.values(communities);
-
-    // 交集/差集独占显示：只保留当前显示区域内的候选
-    list = list.filter(function (item) { return inShownRegion(item.poi.location); });
-
-    var filterVal = parseInt(document.getElementById('filterMax').value, 10);
-    if (!isNaN(filterVal)) {
-        list = list.filter(function (item) {
-            var m = maxMins(item);
-            return m != null && m <= filterVal;
-        });
-    }
-
+/* 列表与批量共用的排序：按当前选择排，避免批量截断取到与界面无关的顺序 */
+function sortPoiList(list) {
     var sortBy = document.getElementById('sortBy').value;
     list.sort(function (a, b) {
         function key(item) {
@@ -303,6 +295,23 @@ function visiblePoiList() {
     return list;
 }
 
+function visiblePoiList() {
+    // 当前列表实际显示的候选：显示区域过滤 + 最长通勤筛选 + 排序（导出与列表共用，所见即所得）
+    var list = Object.values(communities);
+
+    // 交集/差集独占显示：只保留当前显示区域内的候选
+    list = list.filter(function (item) { return inShownRegion(item.poi.location); });
+
+    var filterVal = parseInt(document.getElementById('filterMax').value, 10);
+    if (!isNaN(filterVal)) {
+        list = list.filter(function (item) {
+            var m = maxMins(item);
+            return m != null && m <= filterVal;
+        });
+    }
+    return sortPoiList(list);
+}
+
 function renderPoiList() {
     var box = document.getElementById('poiList');
     box.innerHTML = '';
@@ -311,7 +320,7 @@ function renderPoiList() {
     var list = visiblePoiList();
 
     if (!count) {
-        box.innerHTML = '<div class="hint" style="padding:8px 2px">暂无候选地点：先在 ① 设置起点、② 画等时圈，再点「通勤圈内检索」，或在下方文本框粘贴名单点「任意地点检索」。</div>';
+        box.innerHTML = '<div class="hint" style="padding:8px 2px">暂无候选地点：先在 ① 设置起点、③ 画等时圈，再点「通勤圈内检索」，或在下方文本框粘贴名单点「任意地点检索」。</div>';
         updateActionStates();
         return;
     }
@@ -329,6 +338,7 @@ function renderPoiList() {
         renderPoiRow(item);
         function activate() {
             map.panTo(item.poi.location);
+            if (batchRunning) { toast('批量计算中，本次不重复发起请求'); return; }
             computeCommute(item);
         }
         div.onclick = activate;

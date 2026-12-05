@@ -40,7 +40,7 @@ function shareLink() {
     if (intersectOnly && list.length >= 2) qs.set('intersect', '1');
     var url = location.href.split('?')[0] + '?' + qs.toString();
     copyText(url, function (ok) {
-        toast(ok ? '分享链接已复制，对方打开即自动重现方案' : '复制失败，请手动复制：' + url, 4000);
+        toast(ok ? '分享链接已复制，对方打开后可确认重现方案' : '复制失败，请手动复制：' + url, 4000);
     });
 }
 
@@ -80,26 +80,39 @@ function applyDeepLink() {
                 dataMode: p[4] === 'p' ? 'precise' : 'legacy'
             };
         }).filter(Boolean);
+        var builds;
         if (circleParams.length) {
             if (circleParams.some(function (x) { return x.precise; })) {
                 document.getElementById('preciseChk').checked = true;
             }
-            circleParams.forEach(function (x, i) {
-                setTimeout(function () {
+            builds = circleParams.map(function (x) {
+                return function (done) {
                     addCircleFrom(x.company.id, x.mode, x.minutes, true,
-                        { precise: x.precise, dataMode: x.dataMode });
-                }, 700 * (i + 1));
+                        { precise: x.precise, dataMode: x.dataMode, onDone: done });
+                };
             });
         } else {
-            added.forEach(function (comp, i) {
-                setTimeout(function () { addCircleFrom(comp.id, mode, minutes, true); }, 700 * (i + 1));
+            builds = added.map(function (comp) {
+                return function (done) { addCircleFrom(comp.id, mode, minutes, true, { onDone: done }); };
             });
         }
-        if (qs.get('intersect') === '1' && added.length >= 2) {
+        if (!builds.length) return true;
+        /* 分享链接不能打开就烧配额：先让用户确认，再逐圈构建；进度条「取消」升级为取消全部 */
+        if (!confirm('该分享链接包含 ' + builds.length + ' 个等时圈，打开后将逐个重建。\n' +
+            '实时圈/精确圈会消耗高德配额。现在开始吗？')) return true;
+        var dl = { aborted: false, finished: false, idx: 0 };
+        var cancelBtn = document.getElementById('progCancel');
+        var cancelText = cancelBtn.textContent;
+        cancelBtn.textContent = '取消全部';
+        function finishLink() {
+            if (dl.finished) return;
+            dl.finished = true;
+            cancelBtn.textContent = cancelText;
+            if (qs.get('intersect') !== '1' || added.length < 2) return;
             var tries = 0;
             var iv = setInterval(function () {
                 var ready = circles.filter(function (c) { return c.polygons && c.polygons.length; }).length;
-                if (ready >= added.length || ++tries > 60) {
+                if (ready >= builds.length || ++tries > 60) {
                     clearInterval(iv);
                     document.getElementById('onlyIntersect').checked = true;
                     intersectOnly = true;
@@ -107,6 +120,21 @@ function applyDeepLink() {
                 }
             }, 500);
         }
+        (function loop() {
+            if (dl.aborted || dl.idx >= builds.length) { finishLink(); return; }
+            builds[dl.idx++](function () {
+                if (dl.aborted) { finishLink(); return; }
+                setTimeout(loop, 200);
+            });
+            // addCircleFrom 刚设置了本圈的取消回调：包一层让「取消」同时取消后续排队圈
+            var bar = progressBar();
+            var prev = bar._onCancel;
+            if (prev && !prev._deepLinkWrapped) {
+                var wrapped = function () { dl.aborted = true; prev(); };
+                wrapped._deepLinkWrapped = true;
+                bar._onCancel = wrapped;
+            }
+        })();
     }
     return true;
 }

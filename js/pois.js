@@ -18,6 +18,7 @@ function addCommunity(poi, source) {
     });
     item.marker.on('click', function () {
         map.panTo(poi.location);
+        if (batchRunning) { toast('批量计算中，本次不重复发起请求'); return; }
         computeCommute(item);
     });
     communities[key] = item;
