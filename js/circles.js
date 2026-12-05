@@ -188,6 +188,33 @@ function onSelectAll() {
     saveState();
 }
 
+/* 逐圈重建：先建新圈，成功后再删旧圈；失败/取消时保留旧圈并清掉新占位，
+ * 避免「先删后建」在中途失败（配额、Token、网络）时把用户原有的圈一起丢掉。 */
+function rebuildSelected(sels, buildOne) {
+    var i = 0;
+    (function next() {
+        if (i >= sels.length) return;
+        if (precisePending > 0) { setTimeout(next, 1000); return; }
+        var old = sels[i++];
+        var wasVisible = old.visible !== false;
+        buildOne(old, function (ok, fresh) {
+            if (ok && fresh) {
+                if (circles.indexOf(old) >= 0) removeCircle(old.id);
+                if (!wasVisible && circles.indexOf(fresh) >= 0) {
+                    fresh.visible = false;
+                    applyAllVisibility();
+                }
+            } else if (fresh && circles.indexOf(fresh) >= 0) {
+                // 新圈失败但仍在列表里（如实时圈取消后留下待计算）：清掉它，旧圈不动
+                removeCircle(fresh.id);
+            }
+            renderCircleList();
+            saveState();
+            setTimeout(next, 0);
+        });
+    })();
+}
+
 // 把所有勾选的圈按原起点/方式/颜色重建成指定时长（精确圈保持精确）
 function onRetimeSelected() {
     if (searchRunning || batchRunning || circlePending > 0) { toast('有任务正在进行，请稍候'); return; }
@@ -202,22 +229,17 @@ function onRetimeSelected() {
     if (overLimit) { toast('高德到达圈/Mapbox 圈时长需 ≤60 分钟，实时线网圈可到 120 分钟'); return; }
     sels = sels.filter(function (c) { return c.minutes !== m; });
     if (!sels.length) { toast('选中圈已经是 ' + m + ' 分钟'); return; }
+    if (!confirm('将把选中的 ' + sels.length + ' 个圈改为 ' + m + ' 分钟。\n' +
+        '重建会清空圈内检索结果；若中途失败会保留原圈。\n确定继续？')) return;
     toast('正在重建 ' + sels.length + ' 个圈为 ' + m + ' 分钟…', 4000);
-    var i = 0;
-    (function next() {
-        if (i >= sels.length) return;
-        // 精确圈构建耗时且独占进度条，等其完成再建下一个
-        if (precisePending > 0) { setTimeout(next, 1000); return; }
-        var old = sels[i++];
-        var spec = { companyId: old.companyId, mode: old.mode, color: old.color, precise: old.precise, dataMode: old.dataMode };
-        removeCircle(old.id);
-        // 改时长是重建同一个圈：时段快照沿用原圈，不要被当前选择器改成别的时段
-        addCircleFrom(spec.companyId, spec.mode, m, false, {
-            color: spec.color, precise: spec.precise, dataMode: spec.dataMode,
-            departBucket: old.departBucket, departPin: old.departPin
+    rebuildSelected(sels, function (old, done) {
+        // 改时长是重建同一个圈：时段与步行上限都沿用原圈，不被当前选择器改掉
+        addCircleFrom(old.companyId, old.mode, m, false, {
+            color: old.color, precise: old.precise, dataMode: old.dataMode,
+            departBucket: old.departBucket, departPin: old.departPin,
+            stationWalkMax: old.stationWalkMax, onDone: done
         });
-        setTimeout(next, 500);
-    })();
+    });
 }
 
 /* 更换选中圈颜色：只改显示属性，不动几何/缓存/配额。每组随机分配互不重复的颜色，
@@ -252,38 +274,29 @@ function onRefreshSelected() {
     });
     if (!confirm('将按当前算法与线网重新计算选中的 ' + sels.length + ' 个等时圈。' +
         (hadReal ? '\n实时圈与精确圈会重新请求高德接口、较慢且消耗配额；原有几何缓存会被覆盖。' : '') +
-        '\n确定继续？')) return;
+        '\n重建会清空圈内检索结果；若中途失败会保留原圈。\n确定继续？')) return;
     toast('正在刷新 ' + sels.length + ' 个等时圈…', 4000);
-    var i = 0;
-    (function next() {
-        if (i >= sels.length) return;
-        if (precisePending > 0) { setTimeout(next, 1000); return; }
-        var old = sels[i++];
+    rebuildSelected(sels, function (old, done) {
         // 当前签名（不用 old.geomSig）：删缓存后重建才会真正重算。时段桶必须用圈自己的，
         // 否则「下午刷新早高峰圈」会按下午的桶查缓存，删错键、还可能命中旧几何跳过重算。
         var curSig = circleSig(old.companyId, old.mode, old.minutes, !!old.precise, old.dataMode,
             tpDepartTag(old.departBucket, old.departPin), old.stationWalkMax);
         if (curSig && geomCache[curSig]) { delete geomCache[curSig]; persistGeomCache(); }
-        var spec = { companyId: old.companyId, mode: old.mode, color: old.color, precise: old.precise, dataMode: old.dataMode };
-        var wasVisible = old.visible !== false;
-        removeCircle(old.id);
-        var seqBefore = circleSeq;
-        addCircleFrom(spec.companyId, spec.mode, old.minutes, false, {
-            color: spec.color, precise: spec.precise, dataMode: spec.dataMode,
+        addCircleFrom(old.companyId, old.mode, old.minutes, false, {
+            color: old.color, precise: old.precise, dataMode: old.dataMode,
             departBucket: old.departBucket, departPin: old.departPin,
             // 圈自己的步行上限也要随刷新保留，否则 1500m 的旧圈会被悄悄按默认 900m 重算
-            stationWalkMax: old.stationWalkMax
+            stationWalkMax: old.stationWalkMax, onDone: done
         });
-        // 用新分配的 id 精确定位，避免起点缺失导致 addCircleFrom 提前返回时误改别的圈
-        var fresh = circles.find(function (c) { return c.id > seqBefore; });
-        if (fresh && !wasVisible) { fresh.visible = false; renderCircleList(); applyAllVisibility(); }
-        setTimeout(next, 500);
-    })();
+    });
 }
 
 function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
+    opts = opts || {};
+    // 重建旧圈时需要知道新圈是成功还是失败；普通建圈不传 onDone，无影响
+    function notify(ok, c) { if (typeof opts.onDone === 'function') opts.onDone(ok, c || null); }
     var comp = companies[companyId];
-    if (!comp) { toast('起点不存在，请重新选择'); renderCompanySelects(); return; }
+    if (!comp) { toast('起点不存在，请重新选择'); renderCompanySelects(); notify(false); return; }
     var isTransit = (mode !== 'walk' && mode !== 'ride');
     var isMapbox = mode.indexOf('mapbox-') === 0;
     var isTransitMode = isTransit && !isMapbox;
@@ -298,6 +311,7 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
     if (!minutes || minutes < 1 || minutes > maxMinutes) {
         toast(isMapbox ? 'Mapbox 圈时长需为 1-60 分钟'
             : (isTransit ? ('地铁/公交圈时长需为 1-' + maxMinutes + ' 分钟') : '步行/骑行圈时长需为 1-120 分钟'));
+        notify(false);
         return;
     }
     var color = (opts && opts.color) || PALETTE[circleSeq % PALETTE.length];
@@ -343,6 +357,7 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
         if (!(opts && opts.deferFit)) fitCircle(circle);
         if (!(opts && opts.deferRefresh)) afterCirclesChanged(false);
         if (!skipSave) saveState();
+        notify(true, circle);
         return;
     }
     /* 恢复存档/导入方案包但缓存未命中：**不自动查 API**。一次刷新会把所有圈的导航复核
@@ -353,6 +368,7 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
         refreshCircleLabel(circle);
         if (!(opts && opts.deferRefresh)) afterCirclesChanged(false);
         if (!skipSave) saveState();
+        notify(true, circle);
         return;
     }
 
@@ -364,15 +380,19 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
             endCircleWork(circle);
             progressHide();
             if (cancelled) {
-                removeCircle(circle.id);
+                // 与实时圈一致：保留为「待计算」，用户可勾选后刷新，不必重设起点/方式/时长
+                circle.pendingCompute = true;
+                refreshCircleLabel(circle);
                 if (!skipSave) saveState();
-                toast('已取消');
+                toast('已取消，等时圈已保留为「待计算」');
+                notify(false, circle);
                 return;
             }
             if (!ring || ring.length < 6) {
                 removeCircle(circle.id);
                 if (!skipSave) saveState();
                 toast('精确等时圈计算失败，请稍后重试');
+                notify(false, circle);
                 return;
             }
             circle.polygons = [[ring]];
@@ -381,6 +401,7 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
             refreshCircleLabel(circle);
             fitCircle(circle);
             afterCirclesChanged(false);
+            notify(true, circle);
         }
         progressShow('精确' + MODE_LABEL[mode] + '圈计算中…', function () {
             ctrl.aborted = true;
@@ -399,11 +420,13 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
         refreshCircleLabel(circle);
         fitCircle(circle);
         afterCirclesChanged(false);
+        notify(true, circle);
     } else if (isMapbox) {
         // Mapbox 等时圈：WGS84 请求，返回 GeoJSON（WGS84）再转回 GCJ02 显示
         if (!MAPBOX_TOKEN) {
             toast('需要在 config.yaml 配置 mapbox_token 后刷新');
             removeCircle(circle.id);
+            notify(false, circle);
             return;
         }
         beginCircleWork(circle, false);
@@ -436,6 +459,7 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
                     endCircleWork(c);
                     toast('Mapbox 无返回数据（Token/配额/网络原因），可稍后重试');
                     removeCircle(c.id);
+                    notify(false, c);
                     return;
                 }
                 storeGeom(geomSig, c.polygons);
@@ -443,10 +467,12 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
                 fitCircle(c);
                 afterCirclesChanged(false);
                 endCircleWork(c);
+                notify(true, c);
             }).catch(function () {
                 endCircleWork(c);
                 toast('Mapbox 查询失败（Token/配额/网络原因），可稍后重试');
                 removeCircle(c.id);
+                notify(false, c);
             });
         })(circle, mode.slice(7));
     } else if (dataMode === 'precise') {
@@ -466,12 +492,14 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
                 refreshCircleLabel(circle);
                 if (!skipSave) saveState();
                 toast('已取消，等时圈已保留为「待计算」');
+                notify(false, circle);
                 return;
             }
             if (!polys || !polys.length) {
                 removeCircle(circle.id);
                 if (!skipSave) saveState();
                 toast(errMsg || '实时公交圈计算失败，请稍后重试', 4500);
+                notify(false, circle);
                 return;
             }
             polys.forEach(function (poly) {
@@ -486,6 +514,7 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
                 toast('实时圈完成：' + stats.lines + ' 条线路、' + stats.stations +
                     ' 个可达站点（' + stats.calls + ' 次调用，其中导航复核 ' + (stats.nav || 0) + ' 次）', 4500);
             }
+            notify(true, circle);
         }
         beginCircleWork(circle, true);
         /* 重试只重发「当前在途」的高德请求：旧回调与 15s 超时整批作废、换一次新请求，
@@ -520,6 +549,7 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
                         ? '该区域暂无公交到达圈数据'
                         : '到达圈查询失败（配额或网络原因），可稍后重试');
                     removeCircle(circle.id);
+                    notify(false, circle);
                     return;
                 }
                 for (var i = 0; i < result.bounds.length; i++) {
@@ -535,6 +565,7 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
                     endCircleWork(circle);
                     toast('到达圈数据异常（无可用多边形），请重试');
                     removeCircle(circle.id);
+                    notify(false, circle);
                     return;
                 }
                 storeGeom(geomSig, circle.polygons);
@@ -542,6 +573,7 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
                 fitCircle(circle);
                 afterCirclesChanged(false);
                 endCircleWork(circle);
+                notify(true, circle);
             }
         });
     }
