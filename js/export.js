@@ -2,8 +2,15 @@
 function exportGeoJSON() {
     var sels = circles.filter(function (c) { return c.visible !== false; });
     if (!sels.length) { toast('没有选中的等时圈（请先勾选）'); return; }
+    // 待计算圈 polygons 为空，导出会得到空几何；跳过并明确告知，避免用户以为已留档
+    var ready = sels.filter(function (c) { return c.polygons && c.polygons.length; });
+    var pending = sels.length - ready.length;
+    if (!ready.length) {
+        toast(pending ? '选中的圈都在待计算，暂无可导出的几何' : '没有可导出的等时圈');
+        return;
+    }
     var toWGS = document.getElementById('coord').value === 'WGS84';
-    var features = sels.map(function (c) {
+    var features = ready.map(function (c) {
         var comp = companies[c.companyId];
         var polys = c.polygons.map(function (rings) {
             return rings.map(function (ring) {
@@ -23,7 +30,8 @@ function exportGeoJSON() {
         };
     });
     downloadFile(JSON.stringify({ type: 'FeatureCollection', features: features }), '通勤等时圈.geojson', 'application/geo+json');
-    toast('已导出 GeoJSON（' + features.length + ' 个圈）');
+    toast('已导出 GeoJSON（' + features.length + ' 个圈' +
+        (pending ? '，跳过 ' + pending + ' 个待计算圈' : '') + '）');
 }
 
 function exportCSV() {
@@ -98,10 +106,17 @@ function buildState() {
     };
 }
 
+var stateSaveWarned = false;
 function saveState() {
     try {
         localStorage.setItem('house_tool_state', JSON.stringify(buildState()));
-    } catch (e) { /* ignore */ }
+    } catch (e) {
+        // 存档失败不能静默：本地缓存已满时用户以为自动保存了，刷新后方案全丢
+        if (!stateSaveWarned) {
+            stateSaveWarned = true;
+            toast('本地存档写入失败（浏览器存储可能已满），请点「导出方案包」留档', 6000);
+        }
+    }
 }
 
 /* 逆地理成功后只回写存档中同坐标起点的 city 字段：下次恢复即可跳过重复逆地理请求。
