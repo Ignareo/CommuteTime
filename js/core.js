@@ -71,13 +71,12 @@ function saveKeys(k, c) {
     return true;
 }
 
-/* 换密钥入口：顶部按钮为主，页脚与错误提示条为兜底；弹窗输入框不回显已有密钥 */
+/* 换密钥入口：顶部按钮为主，页脚为兜底；错误提示条只提示并指向顶部按钮，弹窗不回显密钥 */
 function bindRekey(id) {
     var el = document.getElementById(id);
     if (el) el.onclick = function (e) { if (e) e.preventDefault(); showKeyModal(false); };
 }
 bindRekey('headerRekeyBtn');
-bindRekey('keyIssueRekeyBtn');
 bindRekey('rekeyLink');
 document.getElementById('keyIssueDismissBtn').onclick = clearKeyIssue;
 
