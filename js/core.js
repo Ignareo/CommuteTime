@@ -40,6 +40,10 @@ function parseMapView(centerStr, zoomStr) {
     }
 }
 
+function hasUsableKeys() {
+    return !!(AMAP_KEY && AMAP_CODE && AMAP_KEY !== PLACEHOLDER_KEY);
+}
+
 function initKeys(cfgKey, cfgCode, cfgMapbox) {
     var storedKey = localStorage.getItem('amap_key') || '';
     var storedCode = localStorage.getItem('amap_code') || '';
@@ -47,8 +51,8 @@ function initKeys(cfgKey, cfgCode, cfgMapbox) {
     AMAP_CODE = storedCode || cfgCode || '';
     MAPBOX_TOKEN = localStorage.getItem('mapbox_token') || cfgMapbox || '';
 
-    if (!AMAP_KEY || !AMAP_CODE || AMAP_KEY === PLACEHOLDER_KEY) {
-        showKeyModal();
+    if (!hasUsableKeys()) {
+        showKeyModal(true);
     } else {
         loadAMap();
     }
@@ -62,24 +66,62 @@ function saveKeys(k, c) {
     return true;
 }
 
-/* 页脚「重新配置密钥」：换 key 的兜底入口，弹窗输入框不回显已有密钥 */
-document.getElementById('rekeyLink').onclick = function (e) {
-    e.preventDefault();
-    showKeyModal();
-};
+/* 换密钥入口：顶部按钮为主，页脚与错误提示条为兜底；弹窗输入框不回显已有密钥 */
+function bindRekey(id) {
+    var el = document.getElementById(id);
+    if (el) el.onclick = function (e) { if (e) e.preventDefault(); showKeyModal(false); };
+}
+bindRekey('headerRekeyBtn');
+bindRekey('keyIssueRekeyBtn');
+bindRekey('rekeyLink');
+document.getElementById('keyIssueDismissBtn').onclick = clearKeyIssue;
 
-function showKeyModal() {
+/* 密钥格式正确但服务不可用（域名/Key/安全密钥/服务类型）：只提示，不弹窗打断当前操作 */
+var keyIssueShown = {};
+function onKeyProblem(code, detail) {
+    if (keyIssueShown[code]) return;
+    keyIssueShown[code] = true;
+    var text;
+    if (code === 'INVALID_USER_DOMAIN') {
+        text = '密钥格式正确但域名校验失败：' + (detail || location.host) + ' 不在该 Key 的白名单中。';
+    } else if (code === 'API_BAD_KEY') {
+        text = '密钥无效或服务未开通：请确认 Key 类型为「Web端(JS API)」且安全密钥匹配。';
+    } else {
+        text = '密钥不可用（' + code + '）：请检查 Key、安全密钥与服务类型。';
+    }
+    var banner = document.getElementById('keyIssueBanner');
+    if (banner) {
+        banner.querySelector('.txt').textContent = text;
+        banner.classList.add('show');
+    }
+    toast(text + ' 可在页面顶部「更换密钥」重新配置。', 6000);
+}
+function clearKeyIssue() {
+    var banner = document.getElementById('keyIssueBanner');
+    if (banner) banner.classList.remove('show');
+}
+
+var keyModalForced = false;
+function showKeyModal(forced) {
+    keyModalForced = !!forced;
+    clearKeyIssue();
     document.getElementById('keyModal').classList.add('show');
     setTimeout(function () { document.getElementById('modalKey').focus(); }, 0);
 }
 function hideKeyModal() {
+    /* 首次无密钥时 ✕/遮罩/Esc 都不能绕过；已有密钥时仍能正常关掉弹窗 */
+    if (keyModalForced && !hasUsableKeys()) {
+        toast('请先配置高德密钥后再使用');
+        return;
+    }
+    keyModalForced = false;
     document.getElementById('keyModal').classList.remove('show');
 }
 
-/* 弹窗键盘交互：Esc 仅在已有可用密钥时可关（首次无密钥强制配置时 Esc 无效）；Tab 焦点在弹窗内循环 */
+/* 弹窗键盘交互：Tab 焦点在弹窗内循环；关闭是否允许由 hideKeyModal 统一判定 */
 document.getElementById('keyModal').addEventListener('keydown', function (e) {
     if (e.key === 'Escape' || e.key === 'Esc') {
-        if (AMAP_KEY && AMAP_CODE && AMAP_KEY !== PLACEHOLDER_KEY) hideKeyModal();
+        hideKeyModal();
         e.preventDefault();
         return;
     }
@@ -94,7 +136,7 @@ document.getElementById('keyModal').addEventListener('keydown', function (e) {
 document.getElementById('modalSaveBtn').onclick = function () {
     var k = document.getElementById('modalKey').value.trim();
     var c = document.getElementById('modalCode').value.trim();
-    if (saveKeys(k, c)) hideKeyModal();
+    saveKeys(k, c);   // 成功即 reload，无需隐藏弹窗
 };
 
 /* 关闭按钮 + 点击外部空白区域关闭 */
@@ -452,7 +494,7 @@ function amapRequest(label, opts) {
             return;
         }
         if (API_QUOTA_OUT.test(info)) warn('今日配额已用尽，请稍后重试');
-        else if (API_BAD_KEY.test(info)) warn('密钥无效或服务未开通（需「Web端(JS API)」类型）');
+        else if (API_BAD_KEY.test(info)) onKeyProblem('API_BAD_KEY');
         finishReq((status === 'complete' || status === 'no_data') ? 'empty' : 'error', result);
     }
     API_LIVE_RETRY = reqHandle;

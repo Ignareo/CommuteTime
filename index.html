@@ -16,7 +16,15 @@
     <aside id="panel">
         <button id="panelGrab" type="button">▲ 展开面板</button>
         <div id="panelSummary" aria-live="polite"></div>
-        <h1>⏱️ 等时圈通勤工具 <a class="h1-link" href="metro.html" title="查看各城市地铁站可达性排行">→ 地铁可达性</a></h1>
+        <div class="head-row">
+            <h1>⏱️ 等时圈通勤工具 <a class="h1-link" href="metro.html" title="查看各城市地铁站可达性排行">→ 地铁可达性</a></h1>
+            <button id="headerRekeyBtn" class="h1-rekey" type="button" title="重新配置高德地图密钥">🔑 更换密钥</button>
+        </div>
+        <div id="keyIssueBanner" role="status" aria-live="polite">
+            <span class="txt"></span>
+            <button id="keyIssueRekeyBtn" type="button" class="ghost">更换密钥</button>
+            <button id="keyIssueDismissBtn" type="button" class="x" aria-label="关闭提示" title="关闭提示">✕</button>
+        </div>
         <div id="guideBar">
             <span>先<b>搜索或点击地图新建起点</b>，再使用后续功能</span>
             <button type="button" class="x" id="guideClose" title="关闭，不再显示" aria-label="关闭引导">✕</button>
