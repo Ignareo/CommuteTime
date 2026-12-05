@@ -172,10 +172,12 @@ function batchCommute() {
         list = list.filter(function (item) { return inShownRegion(item.poi.location); });
         if (!list.length) { toast('所显示区域内暂无候选地点'); return; }
     }
-    // 与列表同排序，但不套「最长通勤筛选」——未算出的项不该被结果过滤器挡在计算之外
-    list = sortPoiList(list);
+    // 未算出的项优先，组内保持当前列表顺序：否则超过 80 时剩余项会被「通勤时间 99999」永远垫底
+    list = sortPoiList(list).sort(function (a, b) {
+        return (maxMins(a) == null ? 0 : 1) - (maxMins(b) == null ? 0 : 1);
+    });
     if (list.length > 80) {
-        toast('候选超过 80 个，本次按当前列表顺序只计算前 80 个');
+        toast('候选超过 80 个，本次优先计算未算出的，最多 80 个');
         list = list.slice(0, 80);
     }
     batchRunning = true;

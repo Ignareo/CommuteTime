@@ -104,11 +104,12 @@ function applyDeepLink() {
         var cancelBtn = document.getElementById('progCancel');
         var cancelText = cancelBtn.textContent;
         cancelBtn.textContent = '取消全部';
-        function finishLink() {
+        function finishLink(aborted) {
             if (dl.finished) return;
             dl.finished = true;
             cancelBtn.textContent = cancelText;
-            if (qs.get('intersect') !== '1' || added.length < 2) return;
+            // 取消全部时不要再把用户没算完的方案勾成交集
+            if (aborted || qs.get('intersect') !== '1' || added.length < 2) return;
             var tries = 0;
             var iv = setInterval(function () {
                 var ready = circles.filter(function (c) { return c.polygons && c.polygons.length; }).length;
@@ -121,9 +122,9 @@ function applyDeepLink() {
             }, 500);
         }
         (function loop() {
-            if (dl.aborted || dl.idx >= builds.length) { finishLink(); return; }
+            if (dl.aborted || dl.idx >= builds.length) { finishLink(dl.aborted); return; }
             builds[dl.idx++](function () {
-                if (dl.aborted) { finishLink(); return; }
+                if (dl.aborted) { finishLink(true); return; }
                 setTimeout(loop, 200);
             });
             // addCircleFrom 刚设置了本圈的取消回调：包一层让「取消」同时取消后续排队圈

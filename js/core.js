@@ -60,8 +60,13 @@ function initKeys(cfgKey, cfgCode, cfgMapbox) {
 
 function saveKeys(k, c) {
     if (!k || !c) { toast('Key 和安全密钥都要填写'); return false; }
-    localStorage.setItem('amap_key', k);
-    localStorage.setItem('amap_code', c);
+    try {
+        localStorage.setItem('amap_key', k);
+        localStorage.setItem('amap_code', c);
+    } catch (e) {
+        toast('密钥保存失败：浏览器存储不可用，请检查隐私模式或存储空间', 5000);
+        return false;
+    }
     location.reload();
     return true;
 }
@@ -99,6 +104,8 @@ function onKeyProblem(code, detail) {
 function clearKeyIssue() {
     var banner = document.getElementById('keyIssueBanner');
     if (banner) banner.classList.remove('show');
+    // 允许同一错误在用户关闭提示后再次发生时重新提示
+    keyIssueShown = {};
 }
 
 var keyModalForced = false;

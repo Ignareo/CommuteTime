@@ -281,12 +281,21 @@ function onRefreshSelected() {
         // 否则「下午刷新早高峰圈」会按下午的桶查缓存，删错键、还可能命中旧几何跳过重算。
         var curSig = circleSig(old.companyId, old.mode, old.minutes, !!old.precise, old.dataMode,
             tpDepartTag(old.departBucket, old.departPin), old.stationWalkMax);
+        // 失败/取消要把旧几何还回它自己的签名，否则刷新页面后旧圈会变成「待计算」
+        var oldSig = old.geomSig || curSig;
+        var oldPolys = fetchGeom(oldSig) || old.polygons;
         if (curSig && geomCache[curSig]) { delete geomCache[curSig]; persistGeomCache(); }
         addCircleFrom(old.companyId, old.mode, old.minutes, false, {
             color: old.color, precise: old.precise, dataMode: old.dataMode,
             departBucket: old.departBucket, departPin: old.departPin,
             // 圈自己的步行上限也要随刷新保留，否则 1500m 的旧圈会被悄悄按默认 900m 重算
-            stationWalkMax: old.stationWalkMax, onDone: done
+            stationWalkMax: old.stationWalkMax,
+            onDone: function (ok, fresh) {
+                if (!ok && oldSig && oldPolys && oldPolys.length && !geomCache[oldSig]) {
+                    storeGeom(oldSig, oldPolys);
+                }
+                done(ok, fresh);
+            }
         });
     });
 }
