@@ -61,7 +61,7 @@ map_center: "121.4997,31.2397"   # 经度,纬度（默认上海陆家嘴）
 map_zoom: 12
 ```
 
-**Mapbox Token**（仅驾车/骑行/步行(Mapbox)圈用）只能写入 `config.yaml` 的 `mapbox_token`，页面无配置入口；旧版本存过 `localStorage.mapbox_token` 的仍会被读取。配速同理：`walk_speed` / `ride_speed` 是开发者配置（缺省/越界回落 4.5 / 9），方案包仍会携带速度以保证几何缓存命中。
+**Mapbox Token**（仅驾车/骑行/步行(Mapbox)圈用）可写入 `config.yaml` 的 `mapbox_token`，也可与高德密钥在页面顶部的同一个「更换密钥」弹窗里填写（只填 Mapbox 也可；留空表示不修改；本机 `localStorage.mapbox_token` 优先于 config；输入框不回显）。配速同理：`walk_speed` / `ride_speed` 是开发者配置（缺省/越界回落 4.5 / 9），方案包仍会携带速度以保证几何缓存命中。
 
 `metro.html` 在无密钥时可跳过弹窗纯数据浏览（地图区显示占位层，排行榜/单站列表可用）。
 

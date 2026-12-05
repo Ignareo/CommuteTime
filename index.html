@@ -198,14 +198,15 @@
 <div id="keyModal" role="dialog" aria-modal="true" aria-labelledby="keyModalTitle">
     <div class="modal-box">
         <button type="button" id="keyModalClose" class="modal-close" title="关闭" aria-label="关闭">✕</button>
-        <h3 id="keyModalTitle">欢迎使用等时圈通勤工具</h3>
-        <p>本工具使用高德地图服务，需要你在本地配置高德 JS API Key 与安全密钥。密钥仅保存在浏览器 localStorage 中，不会上传到任何服务器。</p>
-        <p class="hint">如果你还没有密钥，可前往 <a href="https://console.amap.com" target="_blank">console.amap.com</a> 免费申请：应用管理 → 创建 Key → 服务平台选「Web端(JS API)」。</p>
-        <input type="text" id="modalKey" placeholder="JS API Key">
-        <input type="text" id="modalCode" placeholder="安全密钥 securityJsCode">
-        <div class="hint">也可以把密钥填入仓库的 <code>config.yaml</code> 后重新部署（公开仓库请谨慎，配置文件仍会被浏览器访问）。</div>
+        <h3 id="keyModalTitle">配置地图服务密钥</h3>
+        <p>可只填需要的一组：高德 JS API Key + 安全密钥，或 Mapbox Token，或都填。留空表示不修改已有配置。输入只保存在浏览器 localStorage，不会上传，也不回显。</p>
+        <p class="hint">高德密钥在 <a href="https://console.amap.com" target="_blank">console.amap.com</a> 申请：创建 Key → 服务平台选「Web端(JS API)」。Mapbox Token 用公开 pk token 即可。</p>
+        <input type="text" id="modalKey" placeholder="高德 JS API Key">
+        <input type="text" id="modalCode" placeholder="高德安全密钥 securityJsCode">
+        <input type="password" id="modalMapbox" placeholder="Mapbox Token（可选，pk.…）" autocomplete="off">
+        <div class="hint">也可把配置填入仓库的 <code>config.yaml</code>；网页留空时继续使用配置或已保存的本机值。</div>
         <div class="actions">
-            <button id="modalSaveBtn">保存并开始使用</button>
+            <button id="modalSaveBtn">保存</button>
         </div>
     </div>
 </div>

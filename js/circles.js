@@ -433,7 +433,7 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
     } else if (isMapbox) {
         // Mapbox 等时圈：WGS84 请求，返回 GeoJSON（WGS84）再转回 GCJ02 显示
         if (!MAPBOX_TOKEN) {
-            toast('需要在 config.yaml 配置 mapbox_token 后刷新');
+            toast('请先配置 Mapbox Token（页面顶部「更换密钥」弹窗，或 config.yaml）');
             removeCircle(circle.id);
             notify(false, circle);
             return;

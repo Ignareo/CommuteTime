@@ -17,6 +17,7 @@ function parseYAML(text) {
 var AMAP_KEY = '';
 var AMAP_CODE = '';
 var MAPBOX_TOKEN = '';
+var MAPBOX_CONFIG_TOKEN = '';   // config.yaml 的兜底值；网页设置只覆盖本机，不回写配置文件
 var PLACEHOLDER_KEY = 'YOUR_KEY_HERE';
 /* 默认视野是全国而不是某个城市：部署者在 config.yaml 写 map_center 就按配置来，
  * 没写时由 IP 定位落到用户所在城市（见 initApp 里的 map.getCity），全国通用。 */
@@ -49,7 +50,8 @@ function initKeys(cfgKey, cfgCode, cfgMapbox) {
     var storedCode = localStorage.getItem('amap_code') || '';
     AMAP_KEY = storedKey || cfgKey || '';
     AMAP_CODE = storedCode || cfgCode || '';
-    MAPBOX_TOKEN = localStorage.getItem('mapbox_token') || cfgMapbox || '';
+    MAPBOX_CONFIG_TOKEN = cfgMapbox || '';
+    MAPBOX_TOKEN = localStorage.getItem('mapbox_token') || MAPBOX_CONFIG_TOKEN;
 
     if (!hasUsableKeys()) {
         showKeyModal(true);
@@ -58,16 +60,43 @@ function initKeys(cfgKey, cfgCode, cfgMapbox) {
     }
 }
 
-function saveKeys(k, c) {
-    if (!k || !c) { toast('Key 和安全密钥都要填写'); return false; }
+function clearKeyInputs() {
+    ['modalKey', 'modalCode', 'modalMapbox'].forEach(function (id) {
+        var el = document.getElementById(id);
+        if (el) el.value = '';
+    });
+}
+
+/* 一个弹窗配置任意组合：只填高德、只填 Mapbox、都填，或都不填（不修改已有配置）。
+ * 高德改动需要 reload 才会重新加载 JSAPI；只改 Mapbox 则直接更新内存值。 */
+function saveCredentials(k, c, m) {
+    k = String(k || '').trim(); c = String(c || '').trim(); m = String(m || '').trim();
+    var wantAmap = !!(k || c), wantMapbox = !!m;
+    if (wantAmap && (!k || !c)) { toast('高德 Key 和安全密钥要一起填写'); return false; }
+    if (!wantAmap && !wantMapbox) {
+        clearKeyInputs();
+        keyModalForced = false;
+        hideKeyModal();
+        if (!hasUsableKeys()) toast('未填写配置；地图功能仍需高德密钥，可随时点顶部「更换密钥」', 5000);
+        return true;
+    }
     try {
-        localStorage.setItem('amap_key', k);
-        localStorage.setItem('amap_code', c);
+        if (wantAmap) {
+            localStorage.setItem('amap_key', k);
+            localStorage.setItem('amap_code', c);
+        }
+        if (wantMapbox) localStorage.setItem('mapbox_token', m);
     } catch (e) {
-        toast('密钥保存失败：浏览器存储不可用，请检查隐私模式或存储空间', 5000);
+        toast('保存失败：浏览器存储不可用，请检查隐私模式或存储空间', 5000);
         return false;
     }
-    location.reload();
+    clearKeyInputs();
+    if (wantAmap) { location.reload(); return true; }
+    MAPBOX_TOKEN = m;
+    keyModalForced = false;
+    hideKeyModal();
+    toast('Mapbox Token 已保存，可新建/刷新 Mapbox 圈' +
+        (hasUsableKeys() ? '' : '；高德密钥仍需配置'), 5000);
     return true;
 }
 
@@ -144,9 +173,10 @@ document.getElementById('keyModal').addEventListener('keydown', function (e) {
 });
 
 document.getElementById('modalSaveBtn').onclick = function () {
-    var k = document.getElementById('modalKey').value.trim();
-    var c = document.getElementById('modalCode').value.trim();
-    saveKeys(k, c);   // 成功即 reload，无需隐藏弹窗
+    var k = document.getElementById('modalKey').value;
+    var c = document.getElementById('modalCode').value;
+    var m = document.getElementById('modalMapbox').value;
+    saveCredentials(k, c, m);   // 高德改动会 reload；只改 Mapbox 则原地关闭
 };
 
 /* 关闭按钮 + 点击外部空白区域关闭 */
