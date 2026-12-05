@@ -98,11 +98,15 @@ function onKeyProblem(code, detail) {
         banner.querySelector('.txt').textContent = text;
         banner.classList.add('show');
     }
+    var dismiss = document.getElementById('keyIssueDismissBtn');
+    if (dismiss) dismiss.hidden = false;
     toast(text + ' 可在页面顶部「更换密钥」重新配置。', 6000);
 }
 function clearKeyIssue() {
     var banner = document.getElementById('keyIssueBanner');
     if (banner) banner.classList.remove('show');
+    var dismiss = document.getElementById('keyIssueDismissBtn');
+    if (dismiss) dismiss.hidden = true;
     // 允许同一错误在用户关闭提示后再次发生时重新提示
     keyIssueShown = {};
 }
