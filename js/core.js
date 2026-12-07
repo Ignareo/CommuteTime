@@ -45,13 +45,18 @@ function hasUsableKeys() {
     return !!(AMAP_KEY && AMAP_CODE && AMAP_KEY !== PLACEHOLDER_KEY);
 }
 
+/* 隐私模式/禁用存储时读取抛异常不能中断启动链，视为「没有本机保存值」 */
+function safeLocalGet(key) {
+    try { return localStorage.getItem(key); } catch (e) { return null; }
+}
+
 function initKeys(cfgKey, cfgCode, cfgMapbox) {
-    var storedKey = localStorage.getItem('amap_key') || '';
-    var storedCode = localStorage.getItem('amap_code') || '';
+    var storedKey = safeLocalGet('amap_key') || '';
+    var storedCode = safeLocalGet('amap_code') || '';
     AMAP_KEY = storedKey || cfgKey || '';
     AMAP_CODE = storedCode || cfgCode || '';
     MAPBOX_CONFIG_TOKEN = cfgMapbox || '';
-    MAPBOX_TOKEN = localStorage.getItem('mapbox_token') || MAPBOX_CONFIG_TOKEN;
+    MAPBOX_TOKEN = safeLocalGet('mapbox_token') || MAPBOX_CONFIG_TOKEN;
 
     if (!hasUsableKeys()) {
         showKeyModal(true);
@@ -117,9 +122,13 @@ function saveCredentials(k, c, m) {
     if (!wantAmap && !wantMapbox) {
         clearKeyInputs();
         updateClearButtons();
-        keyModalForced = false;
-        hideKeyModal();
-        if (!hasUsableKeys()) toast('未填写配置；地图功能仍需高德密钥，可随时点顶部「更换密钥」', 5000);
+        // 首次无密钥时不能借「空保存」绕过强制弹窗，否则页面没有 loadAMap 入口
+        if (!hasUsableKeys()) {
+            toast('未填写配置；地图功能仍需高德密钥，请在上方填写', 5000);
+        } else {
+            keyModalForced = false;
+            hideKeyModal();
+        }
         return true;
     }
     try {
@@ -136,10 +145,14 @@ function saveCredentials(k, c, m) {
     if (wantAmap) { location.reload(); return true; }
     MAPBOX_TOKEN = m;
     updateClearButtons();
-    keyModalForced = false;
-    hideKeyModal();
-    toast('Mapbox Token 已保存，可新建/刷新 Mapbox 圈' +
-        (hasUsableKeys() ? '' : '；高德密钥仍需配置'), 5000);
+    // 弹窗文案允许只填 Mapbox，但 index.html 的地图仍依赖高德；缺高德时必须保持强制弹窗
+    if (!keyModalForced || hasUsableKeys()) {
+        keyModalForced = false;
+        hideKeyModal();
+    }
+    toast('Mapbox Token 已保存' + (hasUsableKeys()
+        ? '，可新建/刷新 Mapbox 圈'
+        : '；高德密钥仍需配置，请在上方继续填写'), 5000);
     return true;
 }
 
@@ -239,6 +252,12 @@ document.getElementById('keyModal').addEventListener('mousedown', function (e) {
     icon.addEventListener('click', function (e) {
         e.stopPropagation();
         icon.classList.toggle('open');
+    });
+    icon.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            icon.classList.toggle('open');
+        }
     });
     document.addEventListener('click', function (e) {
         if (!icon.contains(e.target)) icon.classList.remove('open');
@@ -349,7 +368,7 @@ document.getElementById('progRetry').onclick = function () {
 
 /* 首屏引导条（关闭后写入 localStorage，不再显示） */
 (function initGuideBar() {
-    if (localStorage.getItem('house_tool_guide_closed') === '1') return;
+    if (safeLocalGet('house_tool_guide_closed') === '1') return;
     var bar = document.getElementById('guideBar');
     bar.style.display = 'flex';
     document.getElementById('guideClose').onclick = function () {

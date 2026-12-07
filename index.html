@@ -25,7 +25,7 @@
             <span class="txt"></span>
         </div>
         <div id="guideBar">
-            <span>先<b>搜索或点击地图新建起点</b>，再使用后续功能</span>
+            <span>先<b>搜索或点击地图并确认设为起点</b>，再使用后续功能</span>
             <button type="button" class="x" id="guideClose" title="关闭，不再显示" aria-label="关闭引导">✕</button>
         </div>
 
@@ -188,7 +188,7 @@
 </div>
 <div id="toast" aria-live="polite"></div>
 <div id="mapTip" aria-hidden="true"></div>
-<div id="progBar">
+<div id="progBar" role="status" aria-live="polite">
     <span class="txt"></span>
     <span class="track"><span class="fill"></span></span>
     <button type="button" class="ghost" id="progRetry" style="display:none">重试</button>
@@ -199,7 +199,7 @@
     <div class="modal-box">
         <button type="button" id="keyModalClose" class="modal-close" title="关闭" aria-label="关闭">✕</button>
         <h3 id="keyModalTitle">配置地图服务密钥</h3>
-        <p>可只填需要的一组：高德 JS API Key + 安全密钥，或 Mapbox Token，或都填。留空表示不修改已有配置。输入只保存在浏览器 localStorage，不会上传，也不回显。</p>
+        <p>高德 JS API Key + 安全密钥是本页地图的必需项；Mapbox Token 可单独保存，但不能替代高德密钥。留空表示不修改已有配置。输入只保存在浏览器 localStorage，不会上传，也不回显。</p>
         <p class="hint">高德密钥在 <a href="https://console.amap.com" target="_blank">console.amap.com</a> 申请：创建 Key → 服务平台选「Web端(JS API)」。Mapbox Token 用公开 pk token 即可。</p>
         <input type="text" id="modalKey" placeholder="高德 JS API Key">
         <input type="text" id="modalCode" placeholder="高德安全密钥 securityJsCode">
