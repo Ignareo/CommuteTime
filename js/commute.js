@@ -1,4 +1,6 @@
 /* ============ 真实通勤时间（任意多起点，带缓存、重试与小并发） ============ */
+var infoItem = null;
+
 function computeCommute(item, onDone) {
     // 同一候选连点/Marker+列表同时点会重复发整组请求，先在途的直接吞掉
     if (item._computing) { if (onDone) onDone(); return; }
@@ -135,7 +137,7 @@ function commuteHTML(item) {
         var d = item.data[comp.id];
         var shortName = escapeHtml(comp.name.length > 6 ? comp.name.slice(0, 6) + '…' : comp.name);
         if (!d) { parts.push('<span class="badge">' + shortName + ' 未计算</span>'); return; }
-        if (d.err) { parts.push('<span class="badge r">' + shortName + ' 计算失败·点我重试</span>'); return; }
+        if (d.err) { parts.push('<span class="badge r info-retry" role="button" tabindex="0">' + shortName + ' 计算失败·点我重试</span>'); return; }
         if (d.mins == null) { parts.push('<span class="badge">' + shortName + ' 无公交方案</span>'); return; }
         parts.push('<span class="badge ' + badgeClass(d.mins) + '">' + shortName + ' 公交 ' + d.mins + '′ 换乘' + d.transfers + '</span>');
     });
@@ -146,22 +148,42 @@ function commuteHTML(item) {
     return parts.join('');
 }
 
+function setInfoContent(item) {
+    var box = document.createElement('div');
+    box.style.cssText = 'font-size:13px;padding:4px 6px;max-width:260px';
+    var sub = item.data.subway ? ('🚇 最近地铁：' + escapeHtml(item.data.subway.name) + ' ' + item.data.subway.dist + 'm<br>') : '';
+    box.innerHTML = '<b>' + escapeHtml(item.poi.name) + '</b><br>' + sub + commuteHTML(item);
+    var retries = box.querySelectorAll('.info-retry');
+    Array.prototype.forEach.call(retries, function (el) {
+        el.style.cursor = 'pointer';
+        var retry = function () {
+            if (batchRunning) { toast('批量计算中，本次不重复发起请求'); return; }
+            if (item._computing) { toast('该地点正在计算中'); return; }
+            computeCommute(item);
+        };
+        el.onclick = retry;
+        el.onkeydown = function (ev) {
+            if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); retry(); }
+        };
+    });
+    infoWindow.setContent(box);
+}
+
 function updateItemView(item) {
     // 标记点着色
     var m = maxMins(item);
     var color = m == null ? '#9ca3af' : (m <= 30 ? '#059669' : m <= 45 ? '#d97706' : m <= 60 ? '#ea580c' : '#dc2626');
     item.marker.setContent('<div class="mdot" style="background:' + color + '"></div>');
     if (item.dom) renderPoiRow(item);
+    // 已打开的详情窗跟着结果刷新，避免行里已出结果、弹窗还停在「计算中」
+    if (infoItem === item && infoWindow) setInfoContent(item);
 }
 
 function openInfo(item) {
     if (stationInfoWindow) stationInfoWindow.close();
     if (!infoWindow) infoWindow = new AMap.InfoWindow({ offset: new AMap.Pixel(0, -14) });
-    var sub = item.data.subway ? ('🚇 最近地铁：' + escapeHtml(item.data.subway.name) + ' ' + item.data.subway.dist + 'm<br>') : '';
-    infoWindow.setContent(
-        '<div style="font-size:13px;padding:4px 6px;max-width:260px"><b>' + escapeHtml(item.poi.name) + '</b><br>' +
-        sub + commuteHTML(item) + '</div>'
-    );
+    infoItem = item;
+    setInfoContent(item);
     infoWindow.open(map, item.poi.location);
 }
 

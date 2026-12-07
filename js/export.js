@@ -164,7 +164,9 @@ function persistCompanyCity(item) {
  * queued = 待计算的圈数。
  * 返回 {addedCompanies, addedCircles, skipped, queued} */
 function applyState(state, merge) {
-    var res = { addedCompanies: 0, addedCircles: 0, skipped: 0, queued: 0, hit: 0 };
+    // skipped 仍是总数；invalid/duplicate/noSig 用于区分「为什么没导入」，避免一律说成重复
+    var res = { addedCompanies: 0, addedCircles: 0, skipped: 0, queued: 0, hit: 0,
+        invalid: 0, duplicate: 0, noSig: 0 };
     // 只接受当前 v4 结构；老 A/B 格式与 v-less 包不再迁移，避免无签名圈悄悄排进异步队列
     if (!state || typeof state !== 'object' || state.v !== 4 ||
         !Array.isArray(state.companies) || !Array.isArray(state.circles)) return res;
@@ -182,7 +184,7 @@ function applyState(state, merge) {
     var idMap = {}, lastAdded = null;
     (state.companies || []).forEach(function (c) {
         if (!c || !isFinite(c.lng) || !isFinite(c.lat) || Math.abs(c.lat) > 90 || Math.abs(c.lng) > 180) {
-            res.skipped++;
+            res.skipped++; res.invalid++;
             return;
         }
         if (merge) {
@@ -221,14 +223,14 @@ function applyState(state, merge) {
     savedCircles.forEach(function (c) {
         if (!c) return;
         var cid = idMap[c.companyId];
-        if (!cid) { res.skipped++; return; }   // 起点缺失（包内脏数据）
+        if (!cid) { res.skipped++; res.invalid++; return; }   // 起点缺失（包内脏数据）
         var dataMode = (c.dataMode === 'precise') ? 'precise' : 'legacy';
         // 几何以圈保存时的签名为键；重算签名会跨版本 miss，反而把内置几何作废。
         // 无签名/已知坏签名的圈直接跳过，不再按当前参数生成「假命中」的待计算圈。
         var sig = sigIsStale(c.geomSig) ? '' : (c.geomSig || '');
-        if (!sig) { res.skipped++; return; }
+        if (!sig) { res.skipped++; res.noSig++; return; }
         if (merge) {
-            if (existingSigs[sig]) { res.skipped++; return; }
+            if (existingSigs[sig]) { res.skipped++; res.duplicate++; return; }
             existingSigs[sig] = true;
         }
         var opts = { color: c.color, dataMode: dataMode, geomSig: sig, departBucket: c.departBucket || '', departPin: c.departPin || '' };
@@ -309,7 +311,15 @@ function restoreState() {
             // 恢复过程本身不再发请求，提示无需等待
             setTimeout(function () { toast(msg, res.queued ? 9000 : 3000); }, 600);
         }
-    } catch (e) { renderCompanySelects(); /* ignore */ }
+    } catch (e) {
+        // 坏存档不能静默变成空方案，更不能让后续 saveState 把原值覆盖掉
+        try { localStorage.setItem('house_tool_state_corrupt', raw); } catch (e2) { /* ignore */ }
+        if (!companyList().length) addCompany(new AMap.LngLat(121.4997, 31.2397), '东方明珠广播电视塔', true);
+        renderCompanySelects(); renderChips();
+        window.__restoreDebug = { error: 'bad state', geomEntries: Object.keys(geomCache).length,
+            lzString: (typeof LZString !== 'undefined') };
+        toast('本地存档损坏，已跳过并载入默认起点；原值备份在 house_tool_state_corrupt，可尝试导入方案包', 7000);
+    }
 }
 
 /* ============ 方案包导出 / 导入（纯文本 + lz-string URL 安全压缩） ============
@@ -359,27 +369,37 @@ function exportPackage() {
     });
 }
 
-/* 解析方案包文本：剥 # 说明行/空行 → 拼回单行 → 按前缀解压或裸 JSON 兜底；失败返回 null */
+/* 解析方案包文本：剥 # 说明行/空行 → 拼回单行 → 按前缀解压或裸 JSON 兜底；失败返回 null。
+ * lastPackageError 供导入弹窗区分「文本坏了」与「版本不支持」，避免都提示重新复制。 */
+var lastPackageError = '';
 function parsePackage(raw) {
+    lastPackageError = '';
     var text = String(raw == null ? '' : raw).replace(/^\ufeff/, '').trim();
-    if (!text) return null;
+    if (!text) { lastPackageError = '方案包文本为空'; return null; }
     var body = text.split(/\r?\n/).map(function (l) { return l.trim(); })
         .filter(function (l) { return l && l.charAt(0) !== '#'; }).join('');
-    if (!body) return null;
+    if (!body) { lastPackageError = '方案包只有说明行'; return null; }
     var json = body;
     if (body.indexOf('CTP1:') === 0) {
-        if (typeof LZString === 'undefined') return null;
+        if (typeof LZString === 'undefined') { lastPackageError = 'lz-string 未加载，无法解压方案包'; return null; }
         // 载荷为纯 ASCII 字母表，剥掉一切空白（抵抗聊天工具换行/加空格）
         var b64 = body.slice(5).replace(/\s+/g, '');
         try { json = LZString.decompressFromEncodedURIComponent(b64); } catch (e) { json = null; }
-        if (!json) return null;
+        if (!json) { lastPackageError = '方案包解压失败，请确认文本完整'; return null; }
     }
     try {
         var o = JSON.parse(json);
-        if (!o || typeof o !== 'object' || o.v !== 4) return null;
-        if (!Array.isArray(o.companies) || !Array.isArray(o.circles)) return null;
+        if (!o || typeof o !== 'object') { lastPackageError = '方案包内容不是有效对象'; return null; }
+        if (o.v !== 4) {
+            lastPackageError = '方案包版本 ' + (o.v == null ? '未知' : ('v' + o.v)) + ' 不受支持，需要 v4';
+            return null;
+        }
+        if (!Array.isArray(o.companies) || !Array.isArray(o.circles)) {
+            lastPackageError = '方案包缺少起点或等时圈列表';
+            return null;
+        }
         return o;
-    } catch (e) { return null; }
+    } catch (e) { lastPackageError = '方案包不是合法 JSON'; return null; }
 }
 
 /* 方案包几何并入本地圈缓存：条目已是压缩串原样收编，按 LRU 上限管理，不因存放时间过期 */
@@ -400,8 +420,16 @@ function mergeGeomCache(geomMap) {
     return added;
 }
 
+/* 打开与导入共用同一套忙碌判定：别让用户先选完文件再在点导入时被拒 */
+function packageBusy() {
+    var importing = typeof importRunning !== 'undefined' && importRunning;
+    return searchRunning || batchRunning || stationRunning || importing || circlePending > 0;
+}
+
+var pkgTrigger = null;
 function showPkgModal() {
-    if (searchRunning || batchRunning) { toast('有任务正在进行，请稍候'); return; }
+    if (packageBusy()) { toast('有任务正在进行，请稍候'); return; }
+    pkgTrigger = document.activeElement;
     document.getElementById('pkgText').value = '';
     document.getElementById('pkgFile').value = '';
     document.getElementById('pkgModal').classList.add('show');
@@ -409,13 +437,31 @@ function showPkgModal() {
 }
 function hidePkgModal() {
     document.getElementById('pkgModal').classList.remove('show');
+    if (pkgTrigger && pkgTrigger.focus) pkgTrigger.focus();
+    pkgTrigger = null;
 }
 
+/* 弹窗级 Tab 循环 + 文档级 Esc：焦点移出弹窗后仍能关闭并回到触发按钮 */
+document.getElementById('pkgModal').addEventListener('keydown', function (e) {
+    if (e.key !== 'Tab' || !this.classList.contains('show')) return;
+    var focusables = this.querySelectorAll('.modal-box textarea, .modal-box input, .modal-box button, .modal-box a[href]');
+    if (!focusables.length) return;
+    var first = focusables[0], last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+});
+document.addEventListener('keydown', function (e) {
+    var modal = document.getElementById('pkgModal');
+    if ((e.key === 'Escape' || e.key === 'Esc') && modal.classList.contains('show')) {
+        hidePkgModal(); e.preventDefault();
+    }
+});
+
 function onImportPackage() {
-    if (searchRunning || batchRunning || circlePending > 0) { toast('有任务正在进行，请稍候'); return; }
+    if (packageBusy()) { toast('有任务正在进行，请稍候'); return; }
     var state = parsePackage(document.getElementById('pkgText').value);
     if (!state) {
-        toast('方案包解析失败：请确认文本完整（应为 CTP1: 开头的一行，或裸 JSON）', 4500);
+        toast('方案包导入失败：' + (lastPackageError || '请确认文本完整'), 5000);
         return;
     }
     hidePkgModal();
@@ -423,10 +469,16 @@ function onImportPackage() {
     var res = applyState(state, true);
     setTimeout(function () {
         saveState();
+        var reasons = [];
+        if (res.duplicate) reasons.push('跳过重复 ' + res.duplicate);
+        if (res.noSig) reasons.push('签名过期/缺失 ' + res.noSig);
+        if (res.invalid) reasons.push('数据无效 ' + res.invalid);
+        if (!reasons.length && res.skipped) reasons.push('跳过 ' + res.skipped);
         var msg = '导入完成：起点 +' + res.addedCompanies + '，等时圈 +' + res.addedCircles +
-            '，跳过重复 ' + res.skipped + (geomN ? '，并入圈几何 ' + geomN + ' 条' : '');
+            (reasons.length ? '，' + reasons.join('，') : '') +
+            (geomN ? '，并入圈几何 ' + geomN + ' 条' : '');
         if (res.queued) msg += '；' + res.queued + ' 个圈没有内置几何，已标「待计算」（点「刷新选中圈」重算）';
-        toast(msg, res.queued ? 8000 : 4500);
+        toast(msg, res.queued ? 8000 : 5000);
     }, 700);
 }
 

@@ -322,10 +322,10 @@ function isLegacyMapClickName(name) {
     return typeof name === 'string' && name.indexOf('地图选点') === 0;
 }
 
-/* 点图建起点两段式确认：单击弹确认层，「设为起点」才真正建点；5 秒无操作或点击地图他处自动关闭 */
-var originConfirm = { iw: null, timer: null };
+/* 点图建起点两段式确认：单击弹确认层，「设为起点」才真正建点；点取消或地图他处关闭。
+ * 不设自动关闭计时，避免键盘用户 Tab 到按钮前窗口已消失。 */
+var originConfirm = { iw: null };
 function closeOriginConfirm() {
-    clearTimeout(originConfirm.timer);
     if (originConfirm.iw) originConfirm.iw.close();
 }
 function promptAddOrigin(lnglat) {
@@ -361,7 +361,7 @@ function promptAddOrigin(lnglat) {
     }
     originConfirm.iw.setContent(box);
     originConfirm.iw.open(map, lnglat);
-    originConfirm.timer = setTimeout(closeOriginConfirm, 5000);
+    okBtn.focus();
 }
 
 function initApp() {
@@ -495,12 +495,9 @@ function initApp() {
     document.getElementById('importPkgBtn').onclick = showPkgModal;
     document.getElementById('pkgOkBtn').onclick = onImportPackage;
     document.getElementById('pkgCancelBtn').onclick = hidePkgModal;
-    // 点遮罩关闭；Esc 关闭（焦点在弹窗内时生效）
+    // 点遮罩关闭；Esc/焦点循环由 export.js 统一绑定（焦点移出弹窗也有效）
     document.getElementById('pkgModal').addEventListener('click', function (e) {
         if (e.target === this) hidePkgModal();
-    });
-    document.getElementById('pkgModal').addEventListener('keydown', function (e) {
-        if (e.key === 'Escape' || e.key === 'Esc') { hidePkgModal(); e.preventDefault(); }
     });
     // 文件选择 → 读为文本填入粘贴框（与粘贴走同一条解析路径）
     document.getElementById('pkgFile').onchange = function () {
