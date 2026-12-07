@@ -204,8 +204,10 @@
         <input type="text" id="modalKey" placeholder="高德 JS API Key">
         <input type="text" id="modalCode" placeholder="高德安全密钥 securityJsCode">
         <input type="password" id="modalMapbox" placeholder="Mapbox Token（可选，pk.…）" autocomplete="off">
-        <div class="hint">也可把配置填入仓库的 <code>config.yaml</code>；网页留空时继续使用配置或已保存的本机值。</div>
+        <div class="hint">网站管理员也可配置仓库的 <code>config.yaml</code>。灰色清除按钮表示本机未保存对应项。</div>
         <div class="actions">
+            <button type="button" id="clearAmapBtn" class="ghost" title="清除本机高德 Key/安全密钥，回落到 config.yaml">清除本机高德密钥</button>
+            <button type="button" id="clearMapboxBtn" class="ghost" title="清除本机 Mapbox Token，回落到 config.yaml">清除本机 Mapbox Token</button>
             <button id="modalSaveBtn">保存</button>
         </div>
     </div>

@@ -179,7 +179,9 @@
     .modal-box h3 { font-size: 16px; margin-bottom: 10px; }
     .modal-box p { font-size: 13px; color: #4b5563; line-height: 1.7; margin-bottom: 12px; }
     .modal-box input { margin-bottom: 8px; }
-    .modal-box .actions { display: flex; justify-content: flex-end; margin-top: 14px; }
+    .modal-box .actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 6px; margin-top: 14px; }
+    .modal-box .actions #modalSaveBtn { margin-left: auto; }
+    .modal-box .actions button.ghost { font-size: 12px; }
     @media (max-width: 768px) {
         #app { flex-direction: column-reverse; }
         #container { height: auto; flex: 1; }

@@ -67,6 +67,47 @@ function clearKeyInputs() {
     });
 }
 
+/* 「清除本机设置」只删 localStorage，让页面回落到 config.yaml；按钮在无本机值时禁用 */
+function updateClearButtons() {
+    var saved = { amap: false, mapbox: false };
+    try {
+        saved.amap = !!(localStorage.getItem('amap_key') || localStorage.getItem('amap_code'));
+        saved.mapbox = !!localStorage.getItem('mapbox_token');
+    } catch (e) { /* ignore */ }
+    var a = document.getElementById('clearAmapBtn');
+    var m = document.getElementById('clearMapboxBtn');
+    if (a) {
+        a.disabled = !saved.amap;
+        a.title = saved.amap ? '清除本机高德 Key/安全密钥，回落到 config.yaml' : '本机未保存高德密钥';
+    }
+    if (m) {
+        m.disabled = !saved.mapbox;
+        m.title = saved.mapbox ? '清除本机 Mapbox Token，回落到 config.yaml' : '本机未保存 Mapbox Token';
+    }
+}
+
+function clearStoredAmap() {
+    try {
+        localStorage.removeItem('amap_key');
+        localStorage.removeItem('amap_code');
+    } catch (e) {
+        toast('清除失败：浏览器存储不可用', 5000);
+        return;
+    }
+    clearKeyInputs();
+    location.reload();   // JSAPI 在启动时加载，必须重载才会换用 config.yaml 的值
+}
+
+function clearStoredMapbox() {
+    try { localStorage.removeItem('mapbox_token'); }
+    catch (e) { toast('清除失败：浏览器存储不可用', 5000); return; }
+    MAPBOX_TOKEN = MAPBOX_CONFIG_TOKEN;
+    var input = document.getElementById('modalMapbox');
+    if (input) input.value = '';
+    updateClearButtons();
+    toast(MAPBOX_TOKEN ? '已清除本机 Mapbox Token，当前使用 config.yaml' : '已清除本机 Mapbox Token，当前未配置', 5000);
+}
+
 /* 一个弹窗配置任意组合：只填高德、只填 Mapbox、都填，或都不填（不修改已有配置）。
  * 高德改动需要 reload 才会重新加载 JSAPI；只改 Mapbox 则直接更新内存值。 */
 function saveCredentials(k, c, m) {
@@ -75,6 +116,7 @@ function saveCredentials(k, c, m) {
     if (wantAmap && (!k || !c)) { toast('高德 Key 和安全密钥要一起填写'); return false; }
     if (!wantAmap && !wantMapbox) {
         clearKeyInputs();
+        updateClearButtons();
         keyModalForced = false;
         hideKeyModal();
         if (!hasUsableKeys()) toast('未填写配置；地图功能仍需高德密钥，可随时点顶部「更换密钥」', 5000);
@@ -93,6 +135,7 @@ function saveCredentials(k, c, m) {
     clearKeyInputs();
     if (wantAmap) { location.reload(); return true; }
     MAPBOX_TOKEN = m;
+    updateClearButtons();
     keyModalForced = false;
     hideKeyModal();
     toast('Mapbox Token 已保存，可新建/刷新 Mapbox 圈' +
@@ -107,7 +150,10 @@ function bindRekey(id) {
 }
 bindRekey('headerRekeyBtn');
 bindRekey('rekeyLink');
+document.getElementById('clearAmapBtn').onclick = clearStoredAmap;
+document.getElementById('clearMapboxBtn').onclick = clearStoredMapbox;
 document.getElementById('keyIssueDismissBtn').onclick = clearKeyIssue;
+updateClearButtons();
 
 /* 密钥格式正确但服务不可用（域名/Key/安全密钥/服务类型）：只提示，不弹窗打断当前操作 */
 var keyIssueShown = {};
@@ -144,6 +190,7 @@ var keyModalForced = false;
 function showKeyModal(forced) {
     keyModalForced = !!forced;
     clearKeyIssue();
+    updateClearButtons();
     document.getElementById('keyModal').classList.add('show');
     setTimeout(function () { document.getElementById('modalKey').focus(); }, 0);
 }

@@ -21,5 +21,5 @@ configTextPromise
     .catch(function () {
         applySavedStationRadius();
         syncStationWalkInput();
-        initKeys('', '');
+        initKeys('', '', '');
     });
