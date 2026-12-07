@@ -1,4 +1,13 @@
 /* ============ 导出 ============ */
+/* 圈口径摘要：写入 GeoJSON/CSV，导出文件单独打开也能看出数据源、出发时段与步行上限 */
+function circleSpecText(c) {
+    var source = c.dataMode === 'precise' ? '实时线网'
+        : ((c.mode === 'walk' || c.mode === 'ride') ? (c.approx ? '近似' : '精确') : '高德到达圈');
+    var depart = c.departPin ? c.departPin : (c.departBucket || '现在出发');
+    var walk = c.stationWalkMax ? (c.stationWalkMax + 'm') : '默认';
+    return source + '；出发 ' + depart + '；下车后步行≤' + walk;
+}
+
 function exportGeoJSON() {
     var sels = circles.filter(function (c) { return c.visible !== false; });
     if (!sels.length) { toast('没有选中的等时圈（请先勾选）'); return; }
@@ -22,6 +31,9 @@ function exportGeoJSON() {
             properties: {
                 company: c.companyId,
                 mode: c.mode, minutes: c.minutes, approx: c.approx,
+                data_mode: c.dataMode || '', depart_bucket: c.departBucket || '',
+                depart_pin: c.departPin || '', station_walk_max_m: c.stationWalkMax || 0,
+                created_at: c.createdAt || 0, spec: circleSpecText(c),
                 area_m2: Math.round(c.areaM2 != null ? c.areaM2 : circleAreaM2(c)),
                 center: comp ? [comp.lnglat.lng, comp.lnglat.lat] : null,
                 center_name: comp ? comp.name : null
@@ -39,19 +51,20 @@ function exportCSV() {
     var list = visiblePoiList();
     if (!list.length) { toast(Object.keys(communities).length ? '当前筛选下没有可导出的结果' : '没有可导出的结果'); return; }
     var comps = companyList();
-    var header = ['名称', '地址', '来源', '圈内标签'];
+    var header = ['名称', '地址', '来源', '圈内标签', '圈口径'];
     comps.forEach(function (c) { header.push(c.name + '公交分钟', c.name + '换乘'); });
     var first = firstCompany();
     header.push('直线距首起点(km)', '骑行分钟', '步行分钟', '最近地铁站', '距地铁(m)', '经度', '纬度');
     var rows = [header];
     list.forEach(function (item) {
         var p = item.poi;
-        var tags = Array.from(item.circleIds).map(function (cid) {
-            var c = circles.find(function (x) { return x.id === cid; });
-            return c ? c.label : '';
-        }).filter(Boolean).join('|') || '圈外';
+        var inCircles = Array.from(item.circleIds).map(function (cid) {
+            return circles.find(function (x) { return x.id === cid; });
+        }).filter(Boolean);
+        var tags = inCircles.map(function (c) { return c.label; }).join('|') || '圈外';
+        var specs = inCircles.map(function (c) { return c.label + '（' + circleSpecText(c) + '）'; }).join('|');
         var sub = item.data.subway || {};
-        var row = [p.name, p.address || '', item.source === 'import' ? '导入' : 'POI', tags];
+        var row = [p.name, p.address || '', item.source === 'import' ? '导入' : 'POI', tags, specs];
         comps.forEach(function (c) {
             var d = item.data[c.id] || {};
             row.push(d.mins != null ? d.mins : '', d.transfers != null ? d.transfers : '');
@@ -73,16 +86,19 @@ function exportCSV() {
 
 function downloadFile(content, filename, mime) {
     var blob = new Blob([content], { type: (mime || 'text/plain') + ';charset=utf-8' });
+    var url = URL.createObjectURL(blob);
     var a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
+    a.href = url;
     a.download = filename;
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(a.href);
+    // 立刻 revoke 会让部分浏览器取消尚未开始的下载；留到下一轮事件循环再释放
+    setTimeout(function () { URL.revokeObjectURL(url); document.body.removeChild(a); }, 1000);
 }
 
-/* ============ 方案保存 / 恢复（N起点，兼容老A/B格式） ============ */
-/* v4：相对 v3 增加每圈 dataMode（公交/地铁旧到达圈 vs 高精度实时换乘）——
- * dataMode 参与圈签名（circleSig），缺失会导致恢复/导入时几何缓存 miss、白耗配额重查 */
+/* ============ 方案保存 / 恢复（N起点） ============ */
+/* v4 结构：起点数组 + 圈数组，每圈带 dataMode/geomSig/出发时段/创建时间；
+ * 恢复与导入只认这一版，避免旧格式重算签名把内置几何白白作废 */
 function buildState() {
     return {
         v: 4,
@@ -149,7 +165,9 @@ function persistCompanyCity(item) {
  * 返回 {addedCompanies, addedCircles, skipped, queued} */
 function applyState(state, merge) {
     var res = { addedCompanies: 0, addedCircles: 0, skipped: 0, queued: 0, hit: 0 };
-    if (!state || typeof state !== 'object') return res;
+    // 只接受当前 v4 结构；老 A/B 格式与 v-less 包不再迁移，避免无签名圈悄悄排进异步队列
+    if (!state || typeof state !== 'object' || state.v !== 4 ||
+        !Array.isArray(state.companies) || !Array.isArray(state.circles)) return res;
     // 交集/差集开关先恢复：圈是异步加载的，每个圈加载完 afterCirclesChanged 都会重算
     if (state.intersectOnly !== undefined) {
         intersectOnly = !!state.intersectOnly;
@@ -158,29 +176,6 @@ function applyState(state, merge) {
     if (state.diffOnly !== undefined) {
         diffOnly = !!state.diffOnly;
         document.getElementById('onlyDiff').checked = diffOnly;
-    }
-    // 迁移老格式 {companies:{A:{...},B:{...}}, circles:[{companyId,mode,minutes}]}（仅本机恢复可达）
-    if (!state.v) {
-        var idMap0 = {};
-        ['A', 'B'].forEach(function (s) {
-            var oc = state.companies && state.companies[s];
-            if (oc) {
-                // 存量“地图选点 …”名含经纬度，迁移为 起点N
-                var nm1 = isLegacyMapClickName(oc.name) ? nextDefaultOriginName() : oc.name;
-                var added0 = addCompany(new AMap.LngLat(oc.lng, oc.lat), nm1, true);
-                idMap0[s] = added0.id;
-            }
-        });
-        (state.circles || []).forEach(function (c, i) {
-            var nid = idMap0[c.companyId] || c.companyId;
-            // 与 v4 恢复口径一致：老格式没有 geomSig，必然 miss，同样不自动查 API
-            res.queued++;
-            setTimeout(function () {
-                addCircleFrom(nid, c.mode, c.minutes, true, { deferCompute: true });
-            }, 400 * (i + 1));
-        });
-        renderCompanySelects();
-        return res;
     }
 
     // 起点：merge 时按坐标（5 位小数）匹配已有起点并复用其 id，否则新建并建立 包内id→新id 映射
@@ -217,9 +212,7 @@ function applyState(state, merge) {
     var existingSigs = {};
     if (merge) {
         circles.forEach(function (c) {
-            var sk0 = sigIsStale(c.geomSig) ? '' : (c.geomSig || '');
-            existingSigs[sk0 || circleSig(c.companyId, c.mode, c.minutes, !!c.precise, c.dataMode,
-                tpDepartTag(c.departBucket, c.departPin), c.stationWalkMax)] = true;
+            if (c.geomSig && !sigIsStale(c.geomSig)) existingSigs[c.geomSig] = true;
         });
     }
     var savedCircles = state.circles || [];
@@ -229,14 +222,11 @@ function applyState(state, merge) {
         if (!c) return;
         var cid = idMap[c.companyId];
         if (!cid) { res.skipped++; return; }   // 起点缺失（包内脏数据）
-        var preciseFlag = (c.precise !== undefined) ? !!c.precise : false;
         var dataMode = (c.dataMode === 'precise') ? 'precise' : 'legacy';
-        // 优先用圈保存时的签名：几何就是以它为键存进缓存的。若改用当前参数重算签名，
-        // 代码指纹/速度一变就会 miss，把明明已缓存的圈排队重算一次（白耗配额）。
-        // 旧存档没有 geomSig 才退回当前签名（一次性 miss，重建后会写入 state）。
+        // 几何以圈保存时的签名为键；重算签名会跨版本 miss，反而把内置几何作废。
+        // 无签名/已知坏签名的圈直接跳过，不再按当前参数生成「假命中」的待计算圈。
         var sig = sigIsStale(c.geomSig) ? '' : (c.geomSig || '');
-        sig = sig || circleSig(cid, c.mode, c.minutes, preciseFlag, dataMode,
-            tpDepartTag(c.departBucket, c.departPin), c.stationWalkMax);
+        if (!sig) { res.skipped++; return; }
         if (merge) {
             if (existingSigs[sig]) { res.skipped++; return; }
             existingSigs[sig] = true;
@@ -256,7 +246,7 @@ function applyState(state, merge) {
             if (circles.length > before0) {
                 res.addedCircles++;
                 var nc0 = circles[circles.length - 1];
-                if (c.visible === false || c.useIntersect === false) nc0.visible = false;
+                if (c.visible === false) nc0.visible = false;
                 batchOverlays = nc0.overlays;   // 与旧行为一致：镜头落在最后一个圈
                 batchCount++;
             }
@@ -274,8 +264,7 @@ function applyState(state, merge) {
         if (circles.length > before1) {
             res.addedCircles++;
             var nc1 = circles[circles.length - 1];
-            // 兼容旧版：visible=false 或 useIntersect=false 都视为未勾选
-            if (c.visible === false || c.useIntersect === false) nc1.visible = false;
+            if (c.visible === false) nc1.visible = false;
         }
     });
     if (batchCount || pending) {
@@ -327,8 +316,8 @@ function restoreState() {
  * 包格式：
  *   # 说明行（导入时剥掉，顺带抵抗聊天工具按宽度自动换行）
  *   CTP1:<LZString.compressToEncodedURIComponent(JSON)>
- * JSON = buildState()（v3） + geom（圈几何缓存原样内嵌，跨设备导入零配额秒恢复）。
- * lz-string 不可用时降级输出裸 JSON；导入端相应「先试解压、失败直接 JSON.parse」。 */
+ * JSON = buildState()（v4，含创建时间）+ geom（圈几何缓存原样内嵌，跨设备导入零配额秒恢复）。
+ * 页面已本地加载 lz-string；仍保留裸 JSON 兜底，导入端先试解压、失败直接 JSON.parse。 */
 
 function pad2(n) { return (n < 10 ? '0' : '') + n; }
 
@@ -338,9 +327,8 @@ function collectGeomForExport(state) {
     var out = {};
     (state.circles || []).forEach(function (c) {
         if (!companies[c.companyId]) return;
-        var k0 = sigIsStale(c.geomSig) ? '' : (c.geomSig || '');
-        var storedKey = k0 || circleSig(c.companyId, c.mode, c.minutes, !!c.precise, c.dataMode,
-            tpDepartTag(c.departBucket, c.departPin), c.stationWalkMax);
+        var storedKey = sigIsStale(c.geomSig) ? '' : (c.geomSig || '');
+        if (!storedKey) return;
         var e = geomCache[storedKey];
         if (!e || !e.g) return;
         out[storedKey] = { t: e.t, g: e.g };
@@ -356,7 +344,7 @@ function exportPackage() {
     var json = JSON.stringify(state);
     var payload = (typeof LZString !== 'undefined')
         ? 'CTP1:' + LZString.compressToEncodedURIComponent(json)
-        : json;   // lz-string CDN 不可用时降级为裸 JSON（仍是纯文本）
+        : json;   // 兜底：库未加载时降级为裸 JSON（仍是纯文本）
     var d = new Date();
     var stamp = d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate()) +
         '-' + pad2(d.getHours()) + pad2(d.getMinutes());
@@ -388,7 +376,7 @@ function parsePackage(raw) {
     }
     try {
         var o = JSON.parse(json);
-        if (!o || typeof o !== 'object') return null;
+        if (!o || typeof o !== 'object' || o.v !== 4) return null;
         if (!Array.isArray(o.companies) || !Array.isArray(o.circles)) return null;
         return o;
     } catch (e) { return null; }
