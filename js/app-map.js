@@ -30,12 +30,14 @@ function shareLink() {
     qs.set('run', '1');
     qs.set('mode', document.getElementById('mode').value);
     qs.set('min', document.getElementById('minutes').value);
-    // 等时圈：按 起点序号,模式,分钟,精确,数据源 重复编码，打开链接逐圈重现
+    // 等时圈：起点序号,模式,分钟,精确,数据源,出发桶,钉住时刻,下车后步行上限
+    // 后三项不进链接会让固定时段/步行上限的圈被接收端当前设置静默改造
     circles.forEach(function (c) {
         var idx = list.findIndex(function (x) { return x.id === c.companyId; });
         if (idx < 0) return;
         qs.append('circle', [idx, c.mode, c.minutes, c.precise ? '1' : '0',
-            c.dataMode === 'precise' ? 'p' : 'l'].join(','));
+            c.dataMode === 'precise' ? 'p' : 'l',
+            c.departBucket || '', c.departPin || '', c.stationWalkMax || 0].join(','));
     });
     if (intersectOnly && list.length >= 2) qs.set('intersect', '1');
     var url = location.href.split('?')[0] + '?' + qs.toString();
@@ -74,10 +76,13 @@ function applyDeepLink() {
             if (!isFinite(ci) || !isFinite(m) || m < 1 || !added[ci]) return null;
             var md = p[1] || mode;
             if (!MODE_LABEL[md]) md = mode;
+            var walkMax = parseInt(p[7], 10);
             return {
                 company: added[ci], mode: md, minutes: m,
                 precise: p[3] === '1',
-                dataMode: p[4] === 'p' ? 'precise' : 'legacy'
+                dataMode: p[4] === 'p' ? 'precise' : 'legacy',
+                departBucket: p[5] || '', departPin: p[6] || '',
+                stationWalkMax: isFinite(walkMax) ? walkMax : 0
             };
         }).filter(Boolean);
         var builds;
@@ -87,8 +92,11 @@ function applyDeepLink() {
             }
             builds = circleParams.map(function (x) {
                 return function (done) {
-                    addCircleFrom(x.company.id, x.mode, x.minutes, true,
-                        { precise: x.precise, dataMode: x.dataMode, onDone: done });
+                    addCircleFrom(x.company.id, x.mode, x.minutes, true, {
+                        precise: x.precise, dataMode: x.dataMode,
+                        departBucket: x.departBucket, departPin: x.departPin,
+                        stationWalkMax: x.stationWalkMax, onDone: done
+                    });
                 };
             });
         } else {
