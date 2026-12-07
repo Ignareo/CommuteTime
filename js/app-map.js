@@ -244,16 +244,15 @@ function updatePanelSummary() {
 
 function updateActionStates() {
     var count = Object.keys(communities).length;
-    // 检索/批量/导入/车站与圈构建互斥：共享 #progBar，且新增圈完成时会清空 POI 候选。
-    // 但普通圈可以连续添加（互不共享进度条），只有精确圈需要独占按钮。
+    // 检索/批量/导入/车站与圈构建互斥：其中 #progBar 是单例，圈构建期间不能再发起新圈。
     // pois.js 在本文件之后加载：启动期第一次调用时 importRunning 还未声明，用 typeof 兜底。
     var importing = typeof importRunning !== 'undefined' && importRunning;
     var taskBusy = searchRunning || batchRunning || stationRunning || importing;
     var anyBusy = taskBusy || circlePending > 0;
     var busyHint = '有任务正在进行，请稍候';
     var addBtn = document.getElementById('addCircleBtn');
-    addBtn.disabled = taskBusy || precisePending > 0;
-    addBtn.title = taskBusy ? busyHint : '';
+    addBtn.disabled = anyBusy;
+    addBtn.title = anyBusy ? busyHint : '';
     var retimeBtn = document.getElementById('retimeBtn');
     retimeBtn.disabled = !circles.length || anyBusy;
     retimeBtn.title = !circles.length ? '请先添加等时圈' : (anyBusy ? busyHint : '');

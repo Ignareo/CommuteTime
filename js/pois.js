@@ -19,6 +19,7 @@ function addCommunity(poi, source) {
     item.marker.on('click', function () {
         map.panTo(poi.location);
         if (batchRunning) { toast('批量计算中，本次不重复发起请求'); return; }
+        if (item._computing) { toast('该地点正在计算中'); return; }
         computeCommute(item);
     });
     communities[key] = item;
@@ -243,6 +244,8 @@ function clearCommunities() {
     communities = {};
     // 清空也清掉跨会话保存的导入点；解析缓存保留，方便重新导入时秒回
     importedPois = [];
+    importRetryItems = [];
+    updateImportRetryBtn();
     try { localStorage.removeItem(IMPORTED_KEY); } catch (e) { /* ignore */ }
     renderPoiList();
 }

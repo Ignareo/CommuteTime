@@ -973,7 +973,9 @@ function searchNearbyStations() {
                 drawStationResult(result);
                 var msg = '步行 ≤' + walkMin + ' 分钟可达 ' + result.stations.length + ' 个车站，已画出 ' +
                     result.drawn + ' 条线路' + (result.stopCount ? '、' + result.stopCount + ' 个沿途站点' : '') +
-                    (result.truncated ? '（另 ' + result.truncated + ' 条超出单次上限未画）' : '');
+                    (result.truncated ? '，另 ' + result.truncated + ' 条超出单次上限未画' : '') +
+                    (result.candidateTruncated ? '，仅分析最近 ' + STATION_MAX_CANDIDATES + ' 个候选站（另 ' + result.candidateTruncated + ' 个未分析）' : '') +
+                    (result.failedWalk ? '，' + result.failedWalk + ' 个站点步行计算失败已忽略' : '');
                 finish(false, msg);
             });
         }

@@ -1,7 +1,10 @@
 /* ============ 真实通勤时间（任意多起点，带缓存、重试与小并发） ============ */
 function computeCommute(item, onDone) {
+    // 同一候选连点/Marker+列表同时点会重复发整组请求，先在途的直接吞掉
+    if (item._computing) { if (onDone) onDone(); return; }
     var actives = companyList();
     if (!actives.length) { toast('请先添加起点位置'); if (onDone) onDone(); return; }
+    item._computing = true;
     var pk = poiKey(item.poi);
     var from = [item.poi.location.lng, item.poi.location.lat];
     var mainId = actives[0].id;
@@ -84,6 +87,7 @@ function computeCommute(item, onDone) {
     var pending = 0;
     function finishIfDone() {
         if (pending !== 0) return;
+        item._computing = false;
         updateItemView(item);
         schedulePersistCache();
         if (onDone) onDone(); else openInfo(item);
@@ -164,16 +168,13 @@ function openInfo(item) {
 function batchCommute() {
     if (batchRunning) { toast('批量计算正在进行，请稍候'); return; }
     if (searchRunning || stationRunning || importRunning || circlePending > 0) { toast('有任务正在进行，请稍候'); return; }
-    var list = Object.values(communities);
-    if (!list.length) { toast('请先检索候选地点'); return; }
-    // 交集/差集独占模式下只算显示区域内的候选（省配额，且与列表所见一致）；
-    // 最长通勤筛选是结果过滤器，不作为计算范围（否则未计算项永远算不出来）
-    if (regionsActive()) {
-        list = list.filter(function (item) { return inShownRegion(item.poi.location); });
-        if (!list.length) { toast('所显示区域内暂无候选地点'); return; }
+    var list = visiblePoiList();   // 与列表/导出完全同一口径，进度条分母才对用户所见
+    if (!list.length) {
+        toast(Object.keys(communities).length ? '当前筛选下没有可计算的候选地点' : '请先检索候选地点');
+        return;
     }
     // 未算出的项优先，组内保持当前列表顺序：否则超过 80 时剩余项会被「通勤时间 99999」永远垫底
-    list = sortPoiList(list).sort(function (a, b) {
+    list = list.sort(function (a, b) {
         return (maxMins(a) == null ? 0 : 1) - (maxMins(b) == null ? 0 : 1);
     });
     if (list.length > 80) {
@@ -270,6 +271,8 @@ function renderPoiRow(item) {
     if (retryBtn) {
         retryBtn.onclick = function (ev) {
             ev.stopPropagation();
+            if (batchRunning) { toast('批量计算中，本次不重复发起请求'); return; }
+            if (item._computing) { toast('该地点正在计算中'); return; }
             computeCommute(item);
         };
     }
@@ -341,6 +344,7 @@ function renderPoiList() {
         function activate() {
             map.panTo(item.poi.location);
             if (batchRunning) { toast('批量计算中，本次不重复发起请求'); return; }
+            if (item._computing) { toast('该地点正在计算中'); return; }
             computeCommute(item);
         }
         div.onclick = activate;

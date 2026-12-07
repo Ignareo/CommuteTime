@@ -179,7 +179,7 @@ function renderGeomCacheInfo() {
 
 /* ============ 等时圈 ============ */
 function onAddCircle() {
-    if (searchRunning || batchRunning || precisePending > 0) { toast('有任务正在进行，请稍候'); return; }
+    if (searchRunning || batchRunning || circlePending > 0) { toast('有任务正在进行，请稍候'); return; }
     var companyId = document.getElementById('circleCompany').value;
     var mode = document.getElementById('mode').value;
     var minutes = parseInt(document.getElementById('minutes').value, 10);
@@ -265,6 +265,8 @@ function onRecolorSelected() {
         c.overlays.forEach(function (o) { o.setOptions({ fillColor: c.color, strokeColor: c.color }); });
     });
     renderCircleList();
+    refreshRegions();       // 差集层颜色在建层时固化，换色后要重建
+    renderPoiList();        // 候选标签也用圈色，否则要等下次筛选才刷新
     saveState();
     toast('已随机更换 ' + sels.length + ' 个选中圈的颜色');
 }
@@ -1127,21 +1129,10 @@ function exportIntersectGeoJSON() {
 }
 
 function afterCirclesChanged(notify) {
-    // 圈变化：清除 POI 来源的地点（圈变了结果不再有效），保留导入的并重新计算归属
-    var removedPoi = 0;
-    Object.keys(communities).forEach(function (k) {
-        var item = communities[k];
-        if (item.source === 'poi') {
-            item.marker.setMap(null);
-            delete communities[k];
-            removedPoi++;
-        }
-    });
+    // 圈变化只重算候选归属与区域：通勤结果本身仍然有效，不能把用户花配额查到的 POI 清掉。
+    // notify 仅保留给既有调用方，圈变化不再删除任何候选。
     refreshMembership();
     refreshRegions();
-    if (notify && removedPoi > 0) {
-        toast('等时圈已变更，圈内 POI 检索结果已清除');
-    }
 }
 
 /* ============ 几何：点是否在任一圈 ============ */
