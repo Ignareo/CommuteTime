@@ -159,15 +159,6 @@ function applyState(state, merge) {
         diffOnly = !!state.diffOnly;
         document.getElementById('onlyDiff').checked = diffOnly;
     }
-    // 方案包导入（merge）时速度随包走：circleSig 含速度，先落全局配速变量，
-    // 回放圈的签名才与包内嵌的几何缓存一致（零配额恢复）。
-    // 本机恢复（!merge）则不应用存档速度——配速的唯一来源是 config.yaml，
-    // 避免旧 localStorage 存档静默盖过开发者配置。
-    if (merge) {
-        if (state.walkSpeed) applySpeedConfig(state.walkSpeed, null);
-        if (state.rideSpeed) applySpeedConfig(null, state.rideSpeed);
-    }
-
     // 迁移老格式 {companies:{A:{...},B:{...}}, circles:[{companyId,mode,minutes}]}（仅本机恢复可达）
     if (!state.v) {
         var idMap0 = {};
@@ -291,6 +282,8 @@ function applyState(state, merge) {
             try { map.setFitView(batchOverlays, false, fitAvoid()); } catch (e) { /* ignore */ }
         }
         afterCirclesChanged(false);   // refreshRegions/applyAllVisibility 内部已做，仅算这一次
+        // addCircleFrom 内部已渲染过列表，未勾选标记是在它返回后才改的，这里补一次重绘
+        renderCircleList();
     }
     res.queued = pending;
     if (!merge) circleSeq = Math.max(circleSeq, state.circleSeq || 0);
