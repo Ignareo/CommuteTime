@@ -1,12 +1,12 @@
 /* ============ 等时圈几何缓存（lz-string 压缩存 localStorage） ============
  * 结构 geomCache = { sig: { t: 存入毫秒时间戳, g: compressToUTF16(JSON) } }。
  * sig = 方式|时长|起点经纬度|速度|精确标志，任一变化即 miss 重查，不会读到过期几何。
- * 上限 80 条 LRU + 30 天 TTL；无库（typeof LZString === 'undefined'）时读写均为 no-op。
+ * 上限 80 条 LRU，不按时间过期：方案包里的几何是长期备份，超过 30 天也必须能直接恢复。
+ * 无库（typeof LZString === 'undefined'）时读写均为 no-op。
  * 配额超限只 toast 警告一次/会话，不抛错、不影响主流程。 */
 var geomCache = {};
 var GEOM_CACHE_KEY = 'house_tool_circle_geom';
 var GEOM_CACHE_MAX = 80;
-var GEOM_CACHE_TTL = 30 * 24 * 3600 * 1000;
 var geomCacheWarned = false;
 
 /* 算法指纹：把建圈函数源码与关键预算常量哈希进几何签名。只要代码改了（包括回退），
@@ -94,10 +94,10 @@ function loadGeomCache() {
         var raw = localStorage.getItem(GEOM_CACHE_KEY);
         if (!raw) { renderGeomCacheInfo(); return; }
         var o = JSON.parse(raw);
-        var now = Date.now(), changed = false;
+        var changed = false;
         Object.keys(o).forEach(function (k) {
             var e = o[k];
-            if (!e || !e.g || !e.t || (now - e.t) > GEOM_CACHE_TTL) { changed = true; return; }
+            if (!e || !e.g || !e.t) { changed = true; return; }
             // 写死时段桶的旧几何不可信（见 sigIsStale），启动时顺手清掉
             if (sigIsStale(k)) { changed = true; return; }
             geomCache[k] = e;
@@ -150,7 +150,8 @@ function storeGeom(sig, polygons) {
 
 function fetchGeom(sig) {
     if (typeof LZString === 'undefined' || !sig) return null;
-    return readCompressedEntry(geomCache, sig, GEOM_CACHE_TTL, persistGeomCache,
+    // 几何不设时间过期；readCompressedEntry 仍负责清理解压失败/坏数据。
+    return readCompressedEntry(geomCache, sig, Infinity, persistGeomCache,
         function (polys) { return !!(polys && polys.length); });
 }
 
@@ -158,6 +159,13 @@ function fmtTime(ts) {
     var d = new Date(ts);
     function p(n) { return (n < 10 ? '0' : '') + n; }
     return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+}
+
+function fmtCreatedTime(ts) {
+    var d = new Date(ts);
+    function p(n) { return (n < 10 ? '0' : '') + n; }
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' +
+        p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
 }
 
 function renderGeomCacheInfo() {
@@ -237,7 +245,7 @@ function onRetimeSelected() {
         addCircleFrom(old.companyId, old.mode, m, false, {
             color: old.color, precise: old.precise, dataMode: old.dataMode,
             departBucket: old.departBucket, departPin: old.departPin,
-            stationWalkMax: old.stationWalkMax, onDone: done
+            stationWalkMax: old.stationWalkMax, createdAt: old.createdAt, onDone: done
         });
     });
 }
@@ -289,7 +297,7 @@ function onRefreshSelected() {
             color: old.color, precise: old.precise, dataMode: old.dataMode,
             departBucket: old.departBucket, departPin: old.departPin,
             // 圈自己的步行上限也要随刷新保留，否则 1500m 的旧圈会被悄悄按默认 900m 重算
-            stationWalkMax: old.stationWalkMax,
+            stationWalkMax: old.stationWalkMax, createdAt: old.createdAt,
             onDone: function (ok, fresh) {
                 if (!ok && oldSig && oldPolys && oldPolys.length && !geomCache[oldSig]) {
                     storeGeom(oldSig, oldPolys);
@@ -344,8 +352,11 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
     if (sigIsStale(savedSig)) savedSig = '';
     var geomSig = savedSig || circleSig(companyId, mode, minutes, precise, dataMode,
         tpDepartTag(departBucket, departPin), stationWalkMax);
+    var savedCreatedAt = Number(opts.createdAt);
+    var createdAt = (isFinite(savedCreatedAt) && savedCreatedAt > 0) ? savedCreatedAt : Date.now();
     var circle = {
         id: ++circleSeq,
+        createdAt: createdAt,
         companyId: companyId,
         label: circleLabel(comp, mode, minutes, !isTransit && !precise, precise, 0, dataMode, stationWalkMax, departBucket, departPin),
         mode: mode, minutes: minutes, color: color, approx: !isTransit && !precise, precise: precise,
@@ -640,6 +651,7 @@ function renderCircleList() {
         var label = document.createElement('span');
         label.className = 'label';
         label.textContent = c.label;
+        if (isFinite(c.createdAt) && c.createdAt > 0) label.title = '创建时间：' + fmtCreatedTime(c.createdAt);
         var dot = document.createElement('span');
         dot.className = 'dot';
         dot.style.background = c.color;

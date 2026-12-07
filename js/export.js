@@ -97,7 +97,7 @@ function buildState() {
         }),
         circles: circles.map(function (c) {
             return {
-                id: c.id, companyId: c.companyId, mode: c.mode, minutes: c.minutes,
+                id: c.id, createdAt: c.createdAt || 0, companyId: c.companyId, mode: c.mode, minutes: c.minutes,
                 color: c.color, visible: c.visible, precise: !!c.precise,
                 dataMode: c.dataMode || '', geomSig: c.geomSig || '', stationWalkMax: c.stationWalkMax || 0,
                 departBucket: c.departBucket || '', departPin: c.departPin || ''
@@ -242,6 +242,7 @@ function applyState(state, merge) {
             existingSigs[sig] = true;
         }
         var opts = { color: c.color, dataMode: dataMode, geomSig: sig, departBucket: c.departBucket || '', departPin: c.departPin || '' };
+        if (c.createdAt) opts.createdAt = c.createdAt;
         if (c.stationWalkMax) opts.stationWalkMax = c.stationWalkMax;
         if (c.precise !== undefined) opts.precise = !!c.precise;   // v2 及更早无此字段 → 沿用勾选框
         if (typeof LZString !== 'undefined' && geomCache[sig] && geomCache[sig].g) {
@@ -393,13 +394,13 @@ function parsePackage(raw) {
     } catch (e) { return null; }
 }
 
-/* 方案包几何并入本地圈缓存：条目已是压缩串原样收编，沿用 TTL/LRU 上限 */
+/* 方案包几何并入本地圈缓存：条目已是压缩串原样收编，按 LRU 上限管理，不因存放时间过期 */
 function mergeGeomCache(geomMap) {
     if (!geomMap || typeof geomMap !== 'object') return 0;
     var added = 0, now = Date.now();
     Object.keys(geomMap).forEach(function (k) {
         var e = geomMap[k];
-        if (!e || !e.g || !e.t || (now - e.t) > GEOM_CACHE_TTL) return;
+        if (!e || !e.g || !e.t) return;
         if (geomCache[k]) return;                 // 本地已有则保留本地版本
         geomCache[k] = { t: now, g: e.g };        // 存入时间以本次导入为准
         added++;
