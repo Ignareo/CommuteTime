@@ -537,27 +537,45 @@ var linesData = [];              // lines.json：[{label, color, groups:[gid...]
 var lineOverlays = [];           // 地铁线 Polyline 实例
 var showLines = true;            // 「地图画线」开关
 
-/* ---- URL hash 视图状态同步：#origin=<组id> 表示单站视图 ---- */
-var initialHashGid = parseHashOrigin();   // 仅首屏加载时生效一次
+/* ---- URL hash 视图状态同步：#city=<城市id>&origin=<组id> ----
+ * 组 id 是各城市独立编号（g005 在三城都存在），不带城市会打开错误站。 */
+var initialHash = parseHash();   // 仅首屏加载时生效一次
 var initialHashDone = false;
+var initialCity = '';
+var hashPendingGid = null;       // popstate 跨城切换后待进入的站
 
-function parseHashOrigin() {
-    var m = /[#&]origin=([^&]+)/.exec(location.hash || '');
-    return m ? decodeURIComponent(m[1]) : null;
+function parseHash() {
+    var h = location.hash || '';
+    var cm = /[#&]city=([^&]+)/.exec(h);
+    var om = /[#&]origin=([^&]+)/.exec(h);
+    return {
+        city: cm ? decodeURIComponent(cm[1]) : '',
+        origin: om ? decodeURIComponent(om[1]) : ''
+    };
 }
 
-function originUrl(gid) {  // gid 为 null 时清 hash（回全城视图）
-    return location.pathname + location.search + (gid ? '#origin=' + encodeURIComponent(gid) : '');
+function originUrl(gid) {  // gid 为 null 时只保留城市（回全城视图）
+    return location.pathname + location.search + '#city=' + encodeURIComponent(currentCity || '') +
+        (gid ? '&origin=' + encodeURIComponent(gid) : '');
+}
+function replaceHash(gid) {
+    history.replaceState(null, '', originUrl(gid));
 }
 function pushHash(gid) {
     history.pushState(null, '', originUrl(gid));
 }
 
 window.addEventListener('popstate', function () {
-    var gid = parseHashOrigin();
-    if (gid && groupById[gid]) {
-        if (view !== 'origin' || !originGroup || originGroup.id !== gid) {
-            enterOriginView(groupById[gid], 'none');
+    var h = parseHash();
+    if (h.city && h.city !== currentCity && cityList.some(function (c) { return c.city === h.city; })) {
+        hashPendingGid = h.origin || '';
+        document.getElementById('citySelect').value = h.city;
+        selectCity(h.city, 'none');
+        return;
+    }
+    if (h.origin && groupById[h.origin]) {
+        if (view !== 'origin' || !originGroup || originGroup.id !== h.origin) {
+            enterOriginView(groupById[h.origin], 'none');
         }
     } else if (view === 'origin') {
         backToCityView(false, 'none');
@@ -730,7 +748,11 @@ function loadCityIndex() {
                 sel.appendChild(opt);
             });
             document.getElementById('cityHint').textContent = '';
-            selectCity(cityList[0].city);
+            // 深链接指定城市时先选它再匹配 gid；旧链接没有 city 时仍落到首城
+            initialCity = cityList.some(function (c) { return c.city === initialHash.city; })
+                ? initialHash.city : cityList[0].city;
+            document.getElementById('citySelect').value = initialCity;
+            selectCity(initialCity, 'replace');   // 首屏不额外压一条重复历史
         })
         .catch(function () {
             var sel = document.getElementById('citySelect');
@@ -739,10 +761,11 @@ function loadCityIndex() {
         });
 }
 
-function selectCity(city) {
+function selectCity(city, histMode) {
     currentCity = city;
     backToCityView(true, 'none');
-    pushHash(null);   // 切城市时清 hash（首屏 hash 已由 initialHashGid 捕获，稍后恢复）
+    if (histMode === 'replace') replaceHash(null);
+    else if (histMode !== 'none') pushHash(null);   // 切城市时清掉旧站的 gid；popstate 回退不再压栈
     document.getElementById('searchInput').value = '';   // 避免旧关键词静默过滤新城榜单
     meta = null;
     groups = [];
@@ -770,10 +793,18 @@ function selectCity(city) {
         renderRankTable();
         drawCityView();
         fitGroups();
-        if (!initialHashDone) {
+        if (!initialHashDone && city === initialCity) {
             initialHashDone = true;
-            if (initialHashGid && groupById[initialHashGid]) {
-                enterOriginView(groupById[initialHashGid], 'replace');   // 首屏 URL 带 #origin 时直接进单站视图
+            if (initialHash.origin && groupById[initialHash.origin]) {
+                // push 而非 replace：后退能回到刚写入的全城视图
+                enterOriginView(groupById[initialHash.origin]);
+            }
+        }
+        if (hashPendingGid) {
+            var pendingGid = hashPendingGid;
+            hashPendingGid = '';
+            if (groupById[pendingGid] && (view !== 'origin' || !originGroup || originGroup.id !== pendingGid)) {
+                enterOriginView(groupById[pendingGid], 'none');
             }
         }
         if (meta.unresolved_nodes && meta.unresolved_nodes.length) {
@@ -941,7 +972,8 @@ function showStationInfo(g) {
 }
 
 function highlightStation(g) {
-    if (!map) return;
+    // 无密钥时没有地图可高亮，但榜单行仍可点：直接进单站视图看数据表
+    if (!map) { enterOriginView(g); return; }
     removeHighlight();
     highlightMarker = new AMap.Marker({
         map: map,
@@ -1142,7 +1174,14 @@ function enterOriginView(g, histMode) {
         toast('已加载「' + g.name + '」通勤数据');
         drawOriginView(g, data);
         renderOriginPanel(g, data);
-    }).catch(function () {
+    }).catch(function (err) {
+        if (view !== 'origin' || !originGroup || originGroup.id !== g.id) return;
+        // 无通勤矩阵的站本来就没有 rows 文件，404 是预期的空数据而非故障
+        if (g.avg_minutes == null || (err && String(err.message) === '404')) {
+            drawOriginView(g, { t: {} });
+            renderOriginPanel(g, { t: {} });
+            return;
+        }
         toast('「' + g.name + '」的数据加载失败，请稍后重试', 4000);
         document.getElementById('destList').innerHTML = '<div class="hint">加载失败，点击其他站点重试</div>';
     });
