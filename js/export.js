@@ -247,7 +247,8 @@ function applyState(state, merge) {
             if (ex) {
                 // 本地同签名圈还是「待计算」：包内几何已并入缓存时就地补齐，
                 // 否则只保留本地那一个，避免重复排队
-                var polys = fetchGeom(sig);
+                // ex.circle 为空表示这条是包内自身的重复，没有本地圈可补
+                var polys = ex.circle ? fetchGeom(sig) : null;
                 if (polys && polys.length) {
                     ex.circle.polygons = polys;
                     polys.forEach(function (p) { addPolygonOverlay(ex.circle, p); });
