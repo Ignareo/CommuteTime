@@ -110,6 +110,14 @@
     .intersect-bar { display: flex; gap: 6px; align-items: center; font-size: 12px; color: #374151; margin-top: 8px; flex-wrap: wrap; }
     .intersect-bar label { display: flex; gap: 4px; align-items: center; white-space: nowrap; }
     .circle-item input[type=checkbox] { width: auto; height: auto; margin: 0; }
+    .hole-label {
+        display: inline-flex; align-items: center; gap: 4px;
+        padding: 2px 6px; border-radius: 4px; border: 1px solid #d1d5db;
+        background: rgba(255,255,255,.94); color: #111827;
+        font-size: 11px; line-height: 1.4; white-space: nowrap;
+        box-shadow: 0 1px 4px rgba(0,0,0,.25); pointer-events: none;
+    }
+    .hole-label .dot { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; }
     #intersectInfo { font-size: 12px; color: #6b7280; }
     #diffInfo { font-size: 12px; color: #6b7280; }
     button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible,

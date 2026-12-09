@@ -8,6 +8,9 @@ var geomCache = {};
 var GEOM_CACHE_KEY = 'house_tool_circle_geom';
 var GEOM_CACHE_MAX = 80;
 var geomCacheWarned = false;
+// 孔洞面积标注：只显示、不参与几何；按当前勾选（visible）的圈重建
+var showHoleAreas = false;
+var holeAreaLabels = [];
 
 /* 算法指纹：把建圈函数源码与关键预算常量哈希进几何签名。只要代码改了（包括回退），
  * 签名就与缓存里的旧版本不一致，自动重算——不再依赖人工记得递增 TRANSIT_PRECISE_VER。
@@ -651,6 +654,117 @@ function addPolygonOverlay(circle, rings) {
     circle.overlays.push(polygon);
 }
 
+/* ============ 孔洞面积标注 ============
+ * 圈几何里 poly[0] 是外环，poly[1..] 是洞。这里只读 polygons 算面积/质心，
+ * 不改变几何、不触发重算；标记随勾选、交集/差集模式、删除和换色统一重建。 */
+function holeRingCentroid(ring) {
+    var a = 0, cx = 0, cy = 0;
+    for (var i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+        var f = ring[j][0] * ring[i][1] - ring[i][0] * ring[j][1];
+        a += f;
+        cx += (ring[j][0] + ring[i][0]) * f;
+        cy += (ring[j][1] + ring[i][1]) * f;
+    }
+    a *= 0.5;
+    if (Math.abs(a) < 1e-12) return null;
+    return { lng: cx / (6 * a), lat: cy / (6 * a) };
+}
+
+// 凹洞的质心可能落在洞外：退到包围盒网格里找最靠近质心的内点。
+// 细长/凹形洞在 3×3 上可能一个内点都碰不到，逐级加密到 5×5、9×9、17×17。
+function holeLabelPoint(ring, c) {
+    if (pointInRing([c.lng, c.lat], ring)) return [c.lng, c.lat];
+    var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    ring.forEach(function (p) {
+        if (p[0] < minX) minX = p[0];
+        if (p[0] > maxX) maxX = p[0];
+        if (p[1] < minY) minY = p[1];
+        if (p[1] > maxY) maxY = p[1];
+    });
+    var grids = [3, 5, 9, 17];
+    for (var g = 0; g < grids.length; g++) {
+        var best = null, bd = Infinity;
+        var n = grids[g];
+        for (var ix = 1; ix < n; ix++) {
+            for (var iy = 1; iy < n; iy++) {
+                var pt = [minX + (maxX - minX) * ix / n, minY + (maxY - minY) * iy / n];
+                if (!pointInRing(pt, ring)) continue;
+                var d = tpDist(pt, [c.lng, c.lat]);
+                if (d < bd) { bd = d; best = pt; }
+            }
+        }
+        if (best) return best;
+    }
+    return null;
+}
+
+function formatHoleArea(m2) {
+    if (!(m2 > 0)) return '0 m²';
+    if (m2 >= 1e5) return (m2 / 1e6).toFixed(2) + ' km²';
+    if (m2 >= 1e4) return (m2 / 1e6).toFixed(3) + ' km²';
+    return Math.round(m2) + ' m²';
+}
+
+function circleHoleAreas(c) {
+    var out = [];
+    (c.polygons || []).forEach(function (poly) {
+        for (var i = 1; i < poly.length; i++) {
+            var ring = poly[i];
+            if (!ring || ring.length < 3) continue;
+            var ctr = holeRingCentroid(ring);
+            if (!ctr) continue;
+            var area = Math.abs(tpRingArea2(ring)) * tpMetersPerLngDeg(ctr.lat) * TP_M_PER_LAT_DEG;
+            if (!(area > 0)) continue;
+            var pt = holeLabelPoint(ring, ctr);
+            if (!pt) continue;
+            out.push({ area: area, lng: pt[0], lat: pt[1] });
+        }
+    });
+    out.sort(function (a, b) { return b.area - a.area; });
+    return out;
+}
+
+function clearHoleAreaLabels() {
+    holeAreaLabels.forEach(function (o) { o.setMap(null); });
+    holeAreaLabels = [];
+}
+
+function renderHoleAreaLabels() {
+    clearHoleAreaLabels();
+    var info = document.getElementById('holeAreaInfo');
+    if (!showHoleAreas) { if (info) info.textContent = ''; return; }
+    if (regionsActive()) {
+        if (info) info.textContent = '交集/差集模式下不显示孔洞';
+        return;
+    }
+    var sels = circles.filter(function (c) {
+        return c.visible !== false && c.polygons && c.polygons.length;
+    });
+    if (!sels.length) {
+        if (info) info.textContent = '请先勾选等时圈';
+        return;
+    }
+    var count = 0;
+    sels.forEach(function (c) {
+        circleHoleAreas(c).forEach(function (h) {
+            var marker = new AMap.Marker({
+                map: map,
+                position: [h.lng, h.lat],
+                content: '<div class="hole-label"><span class="dot" style="background:' +
+                    escapeHtml(c.color) + '"></span>孔洞 ' + formatHoleArea(h.area) + '</div>',
+                anchor: 'center',
+                zIndex: 120,
+                clickable: false,
+                title: c.label
+            });
+            if (typeof marker.setAnchor === 'function') marker.setAnchor('center');
+            holeAreaLabels.push(marker);
+            count++;
+        });
+    });
+    if (info) info.textContent = count ? ('已标出 ' + count + ' 个孔洞') : '选中圈没有孔洞';
+}
+
 // setFitView 避让边距（顺序 [上, 下, 左, 右]）：桌面避开左侧面板，竖排避开底部抽屉面板
 function fitAvoid() {
     if (window.innerWidth <= 768) {
@@ -738,6 +852,7 @@ function applyAllVisibility() {
     circles.forEach(applyCircleVisibility);
     intersectOverlays.forEach(function (o) { (intersectOnly && intersectGeom) ? o.show() : o.hide(); });
     diffOverlays.forEach(function (o) { (diffOnly && (diffGeomA || diffGeomB)) ? o.show() : o.hide(); });
+    renderHoleAreaLabels();
 }
 
 function removeCircle(id) {

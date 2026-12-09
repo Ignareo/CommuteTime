@@ -475,6 +475,13 @@ function initApp() {
     document.getElementById('retimeBtn').onclick = onRetimeSelected;
     document.getElementById('refreshCirclesBtn').onclick = onRefreshSelected;
     document.getElementById('recolorCirclesBtn').onclick = onRecolorSelected;
+    var holeAreaChk = document.getElementById('holeAreaChk');
+    if (holeAreaChk) {
+        holeAreaChk.onchange = function () {
+            showHoleAreas = this.checked;
+            renderHoleAreaLabels();
+        };
+    }
     var stationWalkInp = document.getElementById('stationWalkMax');
     if (stationWalkInp) {
         stationWalkInp.onchange = onStationWalkMaxChange;
