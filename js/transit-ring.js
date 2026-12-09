@@ -166,6 +166,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 extraChecked: navExtraCheckNames,
                 holes: holeDiag,
                 holeLines: holeLoaded,
+                holeAnchors: holeAnchors,
                 lineSeen: (function () {
                     var a = [];
                     Object.keys(navLineSeen).forEach(function (q) {
@@ -880,6 +881,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     // 几何落定前的线端补查（最多两轮）：名字只用于 __tpDebug 核对到底补了哪条线
     var navBoundaryRounds = 0, navBoundaryNames = [];
     var navMidAnchors = 0, navMidRaised = 0, navCalNames = [], navCalSkip = [], navMidNames = [];
+    // 方案内锚点实际写入次数：孔洞补查用它判断「没补到线但补到了站」也要重跑
+    var navMidWrites = 0;
     // 速度回填：导航学到的逐线速度在本轮重建线路后，需要一次不带锚点/缩放的预跑，
     // 否则旧 navBias/lineScales（按旧速度反推）会和新速度叠加成双重修正
     var learnedRefresh = 0, preRun = false, preRunDone = false;
@@ -888,7 +891,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     var navLineSeen = {}, navLineLoads = 0, navLinesDone = false, navExtraLoaded = [];
     var navExtraKeys = {}, navExtraChecked = false, navExtraCheckNames = [];
     // 几何落定后的大洞补查：只跑一轮，发现的新线只写本圈临时线网
-    var holeProbeDone = false, holeRerun = false, holeDiag = [], holeLoaded = [];
+    var holeProbeDone = false, holeRerun = false, holeDiag = [], holeLoaded = [], holeAnchors = 0;
     // 站间步行换乘成功松弛的次数（诊断用：TP_XFER_RADIUS 放大后核对是否误连）
     var xferEdges = 0;
     // 第二遍松弛统一把各项耗时乘这个系数。不能在 finish() 里对最终 time 再乘一次：
@@ -982,7 +985,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
      * 下车站会让「快到终点才被锚定」的中间站漏在圈外（实测去申迪东路购物村走 51 路
      * 经过生态园路站，旧逻辑只锚定购物村，生态园路只有模型估值 60 分钟被挡在圈外）。
      * 有坐标时按累计距离占比，坐标缺失时按站数均分；不增加任何请求。 */
-    function navPlanStops(plan, targetKey) {
+    function navPlanStops(plan, targetKey, registerUnknown) {
         var t = 0, broken = false, targetMid = Infinity;
         function stopLoc(stop) {
             var loc = stop && stop.location, lng, lat;
@@ -994,7 +997,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             if (!stop) return null;
             var nm = stop.name || stop.stop_name;
             if (!mode || !nm) return null;
-            var list = byName[stationGroupKey(mode, nm)] || [];
+            var bk = stationGroupKey(mode, nm);
+            var list = byName[bk] || [];
             var n = null;
             var p = stopLoc(stop);
             if (p) {
@@ -1008,12 +1012,23 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             } else if (list.length === 1) {
                 n = nodes[list[0]];
             }
+            /* 孔洞补查的方案里常出现线网还没加载的公交站（763 路在星中路下车换乘，
+             * 但 763 本身没进网）。以前这里直接返回 null，导航给出的 57 分钟到站时刻
+             * 就整段丢失。方案已经给出站名/坐标/到达时刻，直接登记成可达站即可：
+             * 不查 LineSearch、不占搜索额度，只需要它的步行盘参与几何。 */
+            if (!n && registerUnknown && p) {
+                var before = (byName[bk] || []).length;
+                n = registerNode(mode, nm, p[0], p[1]);
+                // 只用来铺导航已证明的到站时刻，不再触发这个站的线路表检索
+                if (n && (byName[bk] || []).length > before) n.known = true;
+            }
             return (n && kindAllowed(n.kind)) ? n : null;
         }
         function put(n, sec) {
             if (targetKey && n.key === targetKey && sec < targetMid) targetMid = sec;
             if (!isFinite(n.navMid) || sec < n.navMid) {
                 n.navMid = sec;
+                navMidWrites++;
                 pushDiag(navMidNames, n.name + '/' + Math.round(sec / 60), 30);
             }
         }
@@ -1265,6 +1280,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         if (!AMap.Transfer || !searchCity || !holes.length) { cb(false); return; }
         estMax = Math.max(estMax, calls + holes.length + TP_HOLE_MAX_LINES + 1);
         var seenBefore = {};
+        var midBefore = navMidWrites;
         Object.keys(navLineSeen).forEach(function (q) { seenBefore[q] = 1; });
         function linesSince(before) {
             var arr = [];
@@ -1286,14 +1302,17 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         function next() {
             if (aborted()) { terminate(true); return; }
             if (i >= holes.length) {
+                holeAnchors = navMidWrites - midBefore;
                 var fresh = linesSince(seenBefore).slice(0, TP_HOLE_MAX_LINES);
-                if (!fresh.length) { cb(false); return; }
+                // 没补到新线也可能补到了方案内的公交站：这些 navMid 必须进第二遍，
+                // 否则 57 分钟的真实方案只停在调试里，几何还是原来的洞。
+                if (!fresh.length) { cb(holeAnchors > 0); return; }
                 estMax = Math.max(estMax, calls + fresh.length + 1);
                 loadNavLines(fresh, function () {
                     holeLoaded = fresh.filter(function (x) { return !!routes[x.q]; }).map(function (x) {
                         return x.nm + '/' + (Math.round(x.dist / 100) / 10) + 'km';
                     });
-                    cb(holeLoaded.length > 0);
+                    cb(holeLoaded.length > 0 || holeAnchors > 0);
                 });
                 return;
             }
@@ -1307,6 +1326,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             };
             holeDiag.push(d);
             var beforeThis = snapshot();
+            var mid0 = navMidWrites;
             navCalls++;
             calls++;
             report('探测等时圈空洞');
@@ -1314,9 +1334,10 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 if (aborted()) { terminate(true); return; }
                 d.min = isFinite(sec) ? Math.round(sec / 60) : null;
                 d.kind = kind || null;
+                d.anchors = navMidWrites - mid0;
                 d.lines = linesSince(beforeThis).map(function (x) { return x.nm; });
                 next();
-            });
+            }, { registerUnknown: true });
         }
         next();
     }
@@ -1356,7 +1377,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         return Math.round(a[Math.floor((a.length - 1) * p)] * 100) / 100;
     }
 
-    function navSearch(node, cb) {
+    function navSearch(node, cb, opts) {
         // 公交圈用 NO_SUBWAY，保证导航给的也是「只坐公交」的时间；常量取不到时退回字面值。
         // 地铁圈与综合圈共用 LEAST_TIME——同一份响应本来就含多套方案，缓存才能跨圈复用。
         var policy = want === 'BUS'
@@ -1407,7 +1428,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                     cb(null, 0, Infinity, 0, { b: b, q: want, p: policyTag, noSol: false });
                     return;
                 }
-                var mid = navPlanStops(bestPlan, node.key);
+                var mid = navPlanStops(bestPlan, node.key, !!(opts && opts.registerUnknown));
                 // 最后一段步行：navSec 是门到门，mid 是下车站时刻，两者之差就是它。
                 // 外推接驳系数时必须扣掉，否则「真实接驳」里混着最后步行，比值系统性偏大。
                 var tail = (isFinite(mid) && mid > 0) ? Math.max(0, Number(bestPlan.time) - mid) : 0;
@@ -2856,9 +2877,9 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             var holes = collectHoles(polys);
             if (holes.length) {
                 holeProbeDone = true;
-                probeGeometryHoles(holes, function (loaded) {
+                probeGeometryHoles(holes, function (changed) {
                     if (aborted()) return;
-                    if (loaded) {
+                    if (changed) {
                         holeRerun = true;
                         finishPass();
                     } else {
