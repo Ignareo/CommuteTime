@@ -190,9 +190,13 @@ function openInfo(item) {
 function batchCommute() {
     if (batchRunning) { toast('批量计算正在进行，请稍候'); return; }
     if (searchRunning || stationRunning || importRunning || circlePending > 0) { toast('有任务正在进行，请稍候'); return; }
-    var list = visiblePoiList();   // 与列表/导出完全同一口径，进度条分母才对用户所见
+    // 与列表/导出完全同一口径，但排除正在单点计算的项：否则会被下面的去重分支
+    // 立即 onDone 计数，导致批量提前结束、单点结束后又多弹一次详情窗
+    var allVisible = visiblePoiList();
+    var list = allVisible.filter(function (it) { return !it._computing; });
     if (!list.length) {
-        toast(Object.keys(communities).length ? '当前筛选下没有可计算的候选地点' : '请先检索候选地点');
+        toast(allVisible.length ? '候选地点正在计算中，请稍候' :
+            (Object.keys(communities).length ? '当前筛选下没有可计算的候选地点' : '请先检索候选地点'));
         return;
     }
     // 未算出的项优先，组内保持当前列表顺序：否则超过 80 时剩余项会被「通勤时间 99999」永远垫底
@@ -204,17 +208,20 @@ function batchCommute() {
         list = list.slice(0, 80);
     }
     batchRunning = true;
-    batchCtrl = { aborted: false };
+    // 每批独立令牌：取消后立刻重启时，旧批次的在飞回调只认自己这批，
+    // 不会推进新批次的进度、继续调度旧列表或误把新批次收尾
+    var ctrl = { aborted: false, finished: false };
     updateActionStates();
     var total = list.length, doneCount = 0, idx = 0;
     // 行内状态徽标：等待中 → 计算中 → 通勤时间徽标（失败则出现「重试」按钮）
     list.forEach(function (item) { item.state = 'wait'; updateItemView(item); });
     progressShow('批量计算通勤…', function () {
-        batchCtrl.aborted = true;
+        ctrl.aborted = true;
         finishAll(true);
     });
     function finishAll(cancelled) {
-        if (!batchRunning) return;   // 取消后在飞请求回落完成时不再重复收尾
+        if (ctrl.finished || !batchRunning) return;   // 本批已收尾 / 已被新批次取代
+        ctrl.finished = true;
         batchRunning = false;
         updateActionStates();
         progressHide();
@@ -226,16 +233,16 @@ function batchCommute() {
             : '批量计算完成，列表已按通勤时间排序');
     }
     function worker() {
-        if (batchCtrl.aborted || idx >= list.length) return;
+        if (ctrl.aborted || ctrl.finished || idx >= list.length) return;
         var item = list[idx++];
         item.state = 'run';
         updateItemView(item);
         computeCommute(item, function () {
+            if (ctrl.finished || ctrl.aborted) return;
             doneCount++;
             item.state = null;
             updateItemView(item);
             if (doneCount >= total) { finishAll(false); return; }
-            if (batchCtrl.aborted) return;
             progressUpdate(doneCount, total, '批量计算通勤');
             worker();
         });

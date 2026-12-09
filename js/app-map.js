@@ -244,7 +244,6 @@ var mapTipTarget = null;
 
 /* 前置条件禁用态与移动端抽屉摘要：候选数/圈数/起点数变化时统一刷新 */
 var batchRunning = false;
-var batchCtrl = null;
 var searchRunning = false;
 var circlePending = 0;   // 正在异步生成几何的圈数（精确/公交/Mapbox）
 var precisePending = 0;  // 其中精确圈数：重建时长时需等它完成再继续
