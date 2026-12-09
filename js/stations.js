@@ -918,6 +918,7 @@ function searchNearbyStations() {
         finished = true;
         stationRunning = false;
         stationCtrl = null;
+        stationCancel = null;
         progressHide();
         renderStationPanel();
         if (msg) toast(msg, 4000);
@@ -929,6 +930,7 @@ function searchNearbyStations() {
         if (stationResult && !stationResult.drawn) stationResult = null;
         finish(true, '已取消附近车站查询');
     }
+    stationCancel = cancel;
     progressShow('附近车站检索中…', cancel);
 
     var searchDone = 0, busPois = [], metroPois = [];

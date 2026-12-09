@@ -233,6 +233,7 @@ var diffGeomB = null;  // 圈B有、A无（B色显示）
 /* 附近车站线路状态：结果含 markers/polylines，仅内存，随查询或起点删除清空 */
 var stationRunning = false;
 var stationCtrl = null;
+var stationCancel = null;   // 当前附近车站检索的取消句柄，删起点时级联中止
 var stationResult = null;
 var stationFilter = { bus: true, metro: true, stops: true };
 var hoveredStationLine = null;
@@ -604,10 +605,15 @@ function removeCompany(id) {
     if (c.marker) c.marker.setMap(null);
     delete companies[id];
     circles.filter(function (x) { return x.companyId === id; }).forEach(function (x) {
+        // 级联中止在途查询，否则回调会把结果画到已删除的圈/起点上，留下孤儿覆盖物
+        if (x._busy && x._abort) x._abort();
         x.overlays.forEach(function (o) { o.setMap(null); });
     });
     circles = circles.filter(function (x) { return x.companyId !== id; });
-    if (stationResult && stationResult.companyId === id) clearStationResult();
+    if (stationResult && stationResult.companyId === id) {
+        if (stationCancel) stationCancel();
+        clearStationResult();
+    }
     renderCircleList();
     renderChips();
     renderCompanySelects();

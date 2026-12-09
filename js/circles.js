@@ -399,7 +399,15 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
         // 精确路网圈：真实步行/骑行路径逐方向二分边界（消耗配额，约 200 次调用）
         var ctrl = { aborted: false };
         beginCircleWork(circle, true);
+        circle._abort = function () {
+            if (circle._cancelled) return;
+            circle._cancelled = true;
+            ctrl.aborted = true;
+            endCircleWork(circle);
+            progressHide();
+        };
         function onPreciseDone(ring, cancelled) {
+            if (circle._cancelled) return;   // 起点已删除：丢弃回调，绝不画孤儿多边形
             endCircleWork(circle);
             progressHide();
             if (cancelled) {
@@ -454,6 +462,11 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
         }
         beginCircleWork(circle, false);
         (function (c, profile) {
+            c._abort = function () {
+                if (c._cancelled) return;
+                c._cancelled = true;
+                endCircleWork(c);
+            };
             toast('Mapbox 等时圈查询中…');
             var wgs = gcj02towgs84(comp.lnglat.lng, comp.lnglat.lat);
             var url = 'https://api.mapbox.com/isochrone/v1/mapbox/' + profile + '/' +
@@ -463,6 +476,7 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
                 if (!r.ok) throw new Error('http ' + r.status);
                 return r.json();
             }).then(function (data) {
+                if (c._cancelled) return;
                 (data.features || []).forEach(function (f) {
                     if (!f.geometry || !f.geometry.coordinates) return;
                     // Polygon 即单个多边形，MultiPolygon 拆成多个，统一归一化入库
@@ -482,6 +496,7 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
                     endCircleWork(c);
                     toast('Mapbox 无返回数据（Token/配额/网络原因），可稍后重试');
                     removeCircle(c.id);
+                    if (!skipSave) saveState();
                     notify(false, c);
                     return;
                 }
@@ -492,9 +507,11 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
                 endCircleWork(c);
                 notify(true, c);
             }).catch(function () {
+                if (c._cancelled) return;
                 endCircleWork(c);
                 toast('Mapbox 查询失败（Token/配额/网络原因），可稍后重试');
                 removeCircle(c.id);
+                if (!skipSave) saveState();
                 notify(false, c);
             });
         })(circle, mode.slice(7));
@@ -503,8 +520,15 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
         // departBucket/departPin 传进建圈流程：导航复核要钉出发时刻，缓存键也要用圈自己的桶
         var tCtrl = { aborted: false, departBucket: departBucket, departPin: departPin, stationWalkMax: circle.stationWalkMax };
         var tFinished = false;
+        circle._abort = function () {
+            if (circle._cancelled) return;
+            circle._cancelled = true;
+            tCtrl.aborted = true;
+            endCircleWork(circle);
+            progressHide();
+        };
         function onTransitDone(polys, cancelled, errMsg, stats) {
-            if (tFinished) return;
+            if (circle._cancelled || tFinished) return;   // 起点已删除：不再装配几何
             tFinished = true;
             endCircleWork(circle);
             progressHide();
@@ -556,6 +580,11 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
     } else {
         toast('到达圈查询中…');
         beginCircleWork(circle, false);
+        circle._abort = function () {
+            if (circle._cancelled) return;
+            circle._cancelled = true;
+            endCircleWork(circle);
+        };
         amapRequest('到达圈', {
             run: function (cb) {
                 // 每个圈独立实例，避免并发查询互相取消
@@ -566,12 +595,14 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
             // 必须以 result.bounds 为准（官方示例同样不检查 status）
             isSuccess: function (s, result) { return !!(result && result.bounds && result.bounds.length); },
             onDone: function (status, result) {
+                if (circle._cancelled) return;
                 if (status !== 'success') {
                     endCircleWork(circle);
                     toast(status === 'empty'
                         ? '该区域暂无公交到达圈数据'
                         : '到达圈查询失败（配额或网络原因），可稍后重试');
                     removeCircle(circle.id);
+                    if (!skipSave) saveState();
                     notify(false, circle);
                     return;
                 }
@@ -588,6 +619,7 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
                     endCircleWork(circle);
                     toast('到达圈数据异常（无可用多边形），请重试');
                     removeCircle(circle.id);
+                    if (!skipSave) saveState();
                     notify(false, circle);
                     return;
                 }
