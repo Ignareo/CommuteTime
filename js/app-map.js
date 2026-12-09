@@ -435,7 +435,7 @@ function initApp() {
     // 用户所在城市，否则全国用户打开就停在默认视野上
     map.getCity(function (info) {
         if (!cityName && info.city) cityName = info.city;
-        if (info && info.city && !companies.length && !mapViewConfigured) map.setCity(info.city);
+        if (info && info.city && !companyList().length && !mapViewConfigured) map.setCity(info.city);
     });
 
     document.getElementById('addCircleBtn').onclick = onAddCircle;

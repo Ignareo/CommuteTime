@@ -60,7 +60,7 @@ function searchCommunities() {
         if (!queue.length) { finishSearch(false); return; }
         var c = queue.shift();
         var bounds = boundsOfCircle(c);
-        rectSearchPaged(bounds, 1, [], function (pois) {
+        rectSearchPaged(bounds, 1, [], ctrl, function (pois) {
             if (ctrl.aborted) return;
             var inside = 0;
             pois.forEach(function (p) {
@@ -92,7 +92,7 @@ function boundsOfCircle(c) {
 /* 圈内候选点检索：外接矩形分页，单页取满 pageSize 才翻页。
  * 单页 50 + 最多 8 页（400 条）比原来 25×12（300 条）覆盖更多、请求少三成——
  * 这是纯搜索配额的消耗，跟建圈共用同一个每日上限。 */
-function rectSearchPaged(bounds, page, acc, done) {
+function rectSearchPaged(bounds, page, acc, ctrl, done) {
     var ps = new AMap.PlaceSearch({
         type: '120300|120301|120302|120303',
         pageSize: TP_AREA_PAGE,
@@ -105,10 +105,11 @@ function rectSearchPaged(bounds, page, acc, done) {
             return s === 'complete' && !!(result && result.poiList && result.poiList.pois && result.poiList.pois.length);
         },
         onDone: function (status, result) {
+            if (ctrl && ctrl.aborted) return;   // 取消后不再翻页，省下剩余检索配额
             if (status === 'success') {
                 acc = acc.concat(result.poiList.pois);
                 if (result.poiList.pois.length >= TP_AREA_PAGE && page < 8) {
-                    setTimeout(function () { rectSearchPaged(bounds, page + 1, acc, done); }, 200);
+                    setTimeout(function () { rectSearchPaged(bounds, page + 1, acc, ctrl, done); }, 200);
                     return;
                 }
             }

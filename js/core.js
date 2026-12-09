@@ -5,7 +5,22 @@ function parseYAML(text) {
         var idx = line.indexOf(':');
         if (idx < 0 || line.trim().startsWith('#')) return;
         var key = line.slice(0, idx).trim();
-        var val = line.slice(idx + 1).trim();
+        // 行尾注释只在引号外才切开：带引号的值里可以合法出现 #（如 token）
+        var raw = line.slice(idx + 1), val = '', quote = '';
+        for (var i = 0; i < raw.length; i++) {
+            var ch = raw.charAt(i);
+            if (quote) {
+                val += ch;
+                if (ch === quote) quote = '';
+            } else if (ch === '"' || ch === "'") {
+                quote = ch; val += ch;
+            } else if (ch === '#') {
+                break;
+            } else {
+                val += ch;
+            }
+        }
+        val = val.trim();
         if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
             val = val.slice(1, -1);
         }
@@ -480,8 +495,11 @@ function apiThrottleWait() {
     var now = Date.now();
     API_BUCKET.tokens = Math.min(API_BUCKET.capacity, API_BUCKET.tokens + (now - API_BUCKET.last) * API_BUCKET.refillPerMs);
     API_BUCKET.last = now;
-    if (API_BUCKET.tokens >= 1) { API_BUCKET.tokens -= 1; return 0; }
-    return Math.ceil((1 - API_BUCKET.tokens) / API_BUCKET.refillPerMs);
+    // 先预占令牌再算等待：同一 tick 的 N 个请求依次得到 0/333/667ms，
+    // 否则它们看到同一个余量、算同一个延迟，随后同时发出（又触发 CUQPS 重试）
+    API_BUCKET.tokens -= 1;
+    if (API_BUCKET.tokens >= 0) return 0;
+    return Math.ceil(-API_BUCKET.tokens / API_BUCKET.refillPerMs);
 }
 var API_RETRY_MAX = 4;
 var API_RETRYABLE = /CUQPS|QPS|TOO_FREQUENT|OVER_FLOW/i;
@@ -752,13 +770,16 @@ function buildPreciseRing(center, mode, minutes, onProgress, onDone, ctrl) {
     function ray(i) {
         var lo = 0, hi = maxR, step = 0;
         routeSec(ptAt(i, hi), function (t) {
+            if (ctrl && ctrl.aborted) return;   // 取消后不再发剩余射线/二分请求
             // 上限可达：边界超出扫描范围，钳制到 maxR
             if (t != null && t <= targetSec) { results[i] = { r: maxR }; finishOne(); return; }
             (function bisect() {
+                if (ctrl && ctrl.aborted) return;
                 if (step >= STEPS) { results[i] = { r: (lo + hi) / 2 }; finishOne(); return; }
                 step++;
                 var mid = (lo + hi) / 2;
                 routeSec(ptAt(i, mid), function (t2) {
+                    if (ctrl && ctrl.aborted) return;
                     if (t2 != null && t2 <= targetSec) lo = mid; else hi = mid;
                     bisect();
                 });
