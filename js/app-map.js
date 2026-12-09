@@ -18,31 +18,42 @@ function fallbackCopy(text) {
     return ok;
 }
 
-// 把当前起点/出行方式/时长编码进 URL，对方打开即自动重现方案
+// 把勾选的等时圈及其起点/设置编码进 URL，对方打开即自动重现方案
 function shareLink() {
-    var list = companyList();
-    if (!list.length) { toast('请先添加起点位置'); return; }
+    var sels = circles.filter(function (c) { return c.visible !== false; });
+    if (!sels.length) { toast(circles.length ? '请先勾选要分享的等时圈' : '请先添加等时圈'); return; }
+    // 只带勾选圈引用到的起点，并按起点去重后重新编号（circle 的序号指向链接里的 point）
+    var origins = [], pos = {};
+    sels.forEach(function (c) {
+        if (pos[c.companyId] !== undefined || !companies[c.companyId]) return;
+        pos[c.companyId] = origins.length;
+        origins.push(companies[c.companyId]);
+    });
+    if (!origins.length) { toast('勾选的等时圈没有对应的起点'); return; }
     var qs = new URLSearchParams();
-    list.forEach(function (c) {
+    origins.forEach(function (c) {
         qs.append('point', c.lnglat.lng.toFixed(6) + ',' + c.lnglat.lat.toFixed(6));
         qs.append('name', c.name);
     });
     qs.set('run', '1');
-    qs.set('mode', document.getElementById('mode').value);
-    qs.set('min', document.getElementById('minutes').value);
+    // 顶层 mode/min 只给旧版无 circle 参数的链接兜底；新链接取第一个勾选圈的设置，
+    // 不再读取「新建等时圈」区域的当前表单值，避免链接里出现与已建圈无关的时长
+    qs.set('mode', sels[0].mode);
+    qs.set('min', String(sels[0].minutes));
     // 等时圈：起点序号,模式,分钟,精确,数据源,出发桶,钉住时刻,下车后步行上限
     // 后三项不进链接会让固定时段/步行上限的圈被接收端当前设置静默改造
-    circles.forEach(function (c) {
-        var idx = list.findIndex(function (x) { return x.id === c.companyId; });
-        if (idx < 0) return;
+    sels.forEach(function (c) {
+        var idx = pos[c.companyId];
+        if (idx === undefined) return;
         qs.append('circle', [idx, c.mode, c.minutes, c.precise ? '1' : '0',
             c.dataMode === 'precise' ? 'p' : 'l',
             c.departBucket || '', c.departPin || '', c.stationWalkMax || 0].join(','));
     });
-    if (intersectOnly && list.length >= 2) qs.set('intersect', '1');
+    if (intersectOnly && sels.length >= 2) qs.set('intersect', '1');
     var url = location.href.split('?')[0] + '?' + qs.toString();
     copyText(url, function (ok) {
-        toast(ok ? '分享链接已复制，对方打开后可确认重现方案' : '复制失败，请手动复制：' + url, 4000);
+        toast(ok ? '分享链接已复制（仅含勾选的 ' + sels.length + ' 个等时圈），对方打开后可确认重现方案'
+                 : '复制失败，请手动复制：' + url, 4000);
     });
 }
 
@@ -69,24 +80,35 @@ function applyDeepLink() {
         document.getElementById('mode').value = mode;
         document.getElementById('minutes').value = minutes;
         renderMinChips();
-        // 分享链接携带的逐圈设置优先于统一 mode/min
-        var circleParams = qs.getAll('circle').map(function (s) {
+        // 分享链接携带的逐圈设置优先于统一 mode/min。
+        // mode 本身可能含逗号（如 SUBWAY,BUS），不能按位置取字段：从尾部倒推固定字段，
+        // 剩余中间部分拼回 mode，否则会把 BUS 当分钟数、整条圈参数被丢弃后退回当前表单设置。
+        // 旧版链接只有 3 个尾字段（分钟/精确/数据源），新版有 6 个（另有出发桶/时刻/步行上限）。
+        var rawCircles = qs.getAll('circle');
+        var circleParams = rawCircles.map(function (s) {
             var p = String(s).split(',');
-            var ci = parseInt(p[0], 10), m = parseInt(p[2], 10);
+            var tail = p.length >= 8 ? 6 : 3;
+            if (p.length < tail + 2) return null;
+            var at = p.length - tail;
+            var ci = parseInt(p[0], 10), m = parseInt(p[at], 10);
             if (!isFinite(ci) || !isFinite(m) || m < 1 || !added[ci]) return null;
-            var md = p[1] || mode;
+            var md = p.slice(1, at).join(',') || mode;
             if (!MODE_LABEL[md]) md = mode;
-            var walkMax = parseInt(p[7], 10);
+            var walkMax = tail === 6 ? parseInt(p[p.length - 1], 10) : NaN;
             return {
                 company: added[ci], mode: md, minutes: m,
-                precise: p[3] === '1',
-                dataMode: p[4] === 'p' ? 'precise' : 'legacy',
-                departBucket: p[5] || '', departPin: p[6] || '',
+                precise: p[at + 1] === '1',
+                dataMode: p[at + 2] === 'p' ? 'precise' : 'legacy',
+                departBucket: tail === 6 ? (p[at + 3] || '') : '',
+                departPin: tail === 6 ? (p[at + 4] || '') : '',
                 stationWalkMax: isFinite(walkMax) ? walkMax : 0
             };
         }).filter(Boolean);
         var builds;
-        if (circleParams.length) {
+        // 只有完全没带 circle 参数的旧链接才按统一 mode/min 兜底；
+        // 带了参数却全部无效说明链接损坏，不能再静默按当前表单设置建圈
+        if (rawCircles.length) {
+            if (!circleParams.length) { toast('分享链接的等时圈参数无法解析，已只恢复起点'); return true; }
             if (circleParams.some(function (x) { return x.precise; })) {
                 document.getElementById('preciseChk').checked = true;
             }
@@ -116,8 +138,9 @@ function applyDeepLink() {
             if (dl.finished) return;
             dl.finished = true;
             cancelBtn.textContent = cancelText;
-            // 取消全部时不要再把用户没算完的方案勾成交集
-            if (aborted || qs.get('intersect') !== '1' || added.length < 2) return;
+            // 取消全部时不要再把用户没算完的方案勾成交集；勾选圈可能同属一个起点，
+            // 所以按待建圈数判断，而不是起点数
+            if (aborted || qs.get('intersect') !== '1' || builds.length < 2) return;
             var tries = 0;
             var iv = setInterval(function () {
                 var ready = circles.filter(function (c) { return c.polygons && c.polygons.length; }).length;

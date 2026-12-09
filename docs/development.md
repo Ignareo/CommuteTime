@@ -104,7 +104,7 @@ map_zoom: 12
 - **通勤计算**：结果缓存相同起点+候选不重复请求；高德接口统一经 `amapRequest` 令牌桶限流，遇限流自动退避重试，配额耗尽明确报错（不会误判为「无公交方案」）。
 - **附近车站线路**（`searchNearbyStations`）：PlaceSearch 找公交站(150700)/地铁站(150500)，`AMap.Walking` 逐站算真实步行时间并按设定时长过滤；站点 POI 的 `address` 给出途经线路名（公交「167路;18路」、地铁「1号线;2号线」），再用 `AMap.LineSearch`（extensions all）按名取 `path` 折线与 `via_stops`（含每站名称/坐标，沿途站点零额外请求）。单次最多 24 个候选站（先按直线距离粗筛）、50 条线路（按步行时间由近到远），步行时间与线路走向分别缓存于 `house_tool_station_walk_cache` / `house_tool_station_line_cache_v2`。线路高亮（悬停/点击）通过独立的白色 halo Polyline 实现，沿途站点用去重后的 CircleMarker 绘制；悬停名称用 `#mapTip` 固定定位浮层（不触发 InfoWindow），线路详情用 `stationInfoWindow`（`autoMove:false`）在点击位置打开，避免视野偏移。
 - **面积**：环面积按参考纬度做球面近似换算（`ringAreaM2`）。
-- **方案包/分享链接**：把起点与圈几何序列化为纯文本（lz-string 压缩），可跨设备导入导出；导入为追加语义，重复项自动跳过。
+- **方案包/分享链接**：方案包把全部起点与圈几何序列化为纯文本（lz-string 压缩），可跨设备导入导出；导入为追加语义，重复项自动跳过。分享链接只编码勾选的等时圈及其对应起点。
 
 ### metro.html（本地预计算）
 
