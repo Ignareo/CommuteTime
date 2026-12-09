@@ -517,6 +517,10 @@ var TP_METRO_PROBE_MIN_RADIUS = 300;             // 探测半径下限
  * 不增加「搜索周边」（PlaceSearch.searchNearBy）的调用。 */
 var TP_MAX_PROBE_LINES = 2;
 var TP_PROBE_SCREEN = 6;                         // 每站最多预查站序的候选线路数（只花 LineSearch）
+/* 探测站 POI 的线路名保留上限：枢纽站的 buslines 可达二三十条，原来只留前 12 条，
+ * 第 13 条之后的长线永远进不了候选。只放宽保留数，不增加 PlaceSearch 页数/调用次数，
+ * 也不增加每站的预查名额（仍然只查 TP_PROBE_SCREEN 条站序）。 */
+var TP_PROBE_STOP_LINES = 30;
 /* 线端带：已加载轨道线的首末站单列 3 个探测名额。度假区/新城的地铁终点站 POI 地址
  * 常只写轨道线（上海 11 号线迪士尼写「(在建)21号线;11号线」），既过不了「挂线数 ≤1」
  * 的筛子，也挤不进「最早到的 9 个」；按「离起点距离 × 剩余步行半径」降序取最远且

@@ -43,6 +43,7 @@ function tpAlgoSig() {
         TP_METRO_PROBE_NEAR_MAX_M + '|' + TP_METRO_PROBE_NEAR_CAP + '|' + TP_METRO_PROBE_NEAR_MIN_RATIO + '|' +
         TP_METRO_PROBE_MID_MIN_M + '|' + TP_METRO_PROBE_MID_MAX_M + '|' + TP_METRO_PROBE_MID_CAP + '|' +
         TP_METRO_PROBE_MIN_RADIUS + '|' + TP_MAX_PROBE_LINES + '|' + TP_PROBE_SCREEN + '|' +
+        TP_PROBE_STOP_LINES + '|' +
         TP_METRO_PROBE_TERMINAL_CAP + '|' +
         TP_NAV_REFINE_HUB_MAX + '|' + TP_NAV_MID_REFINE_MAX + '|' + TP_NAV_UNCAL_REFINE_MAX + '|' +
         TP_NAV_EDGE_AUDIT_MAX + '|' + TP_NAV_EDGE_AUDIT_NEAR + '|' +
