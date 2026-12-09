@@ -164,6 +164,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 },
                 extraLines: navExtraLoaded,
                 extraChecked: navExtraCheckNames,
+                holes: holeDiag,
+                holeLines: holeLoaded,
                 lineSeen: (function () {
                     var a = [];
                     Object.keys(navLineSeen).forEach(function (q) {
@@ -885,6 +887,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     // 补一次 LineSearch 写回沿线站点，第二遍松弛就能沿它传播（导航学到的速度也已缓存）。
     var navLineSeen = {}, navLineLoads = 0, navLinesDone = false, navExtraLoaded = [];
     var navExtraKeys = {}, navExtraChecked = false, navExtraCheckNames = [];
+    // 几何落定后的大洞补查：只跑一轮，发现的新线只写本圈临时线网
+    var holeProbeDone = false, holeRerun = false, holeDiag = [], holeLoaded = [];
     // 站间步行换乘成功松弛的次数（诊断用：TP_XFER_RADIUS 放大后核对是否误连）
     var xferEdges = 0;
     // 第二遍松弛统一把各项耗时乘这个系数。不能在 finish() 里对最终 time 再乘一次：
@@ -1194,6 +1198,122 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 if (!variants || !variants.length) { queryState[x.q] = 'failed'; next(); return; }
                 queryState[x.q] = 'done';
                 buildRoutes(x.q, variants);
+                next();
+            });
+        }
+        next();
+    }
+
+    /* 从已完成几何里挑出值得复查的大洞。tpIsochronePolygons 返回 [外环, 洞, 洞...]，
+     * 洞内没有任何可达站的步行盘——它既可能是水面，也可能是「缺一条接驳线」。面积阈值
+     * 把水面边角的小洞滤掉，按面积取前几个；洞心用多边形质心，凹洞质心落在洞外时退到
+     * 包围盒网格里最靠近质心的内点，保证导航目的地确实在洞里。 */
+    function holeCentroid(ring) {
+        var a = 0, cx = 0, cy = 0;
+        for (var i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+            var f = ring[j][0] * ring[i][1] - ring[i][0] * ring[j][1];
+            a += f;
+            cx += (ring[j][0] + ring[i][0]) * f;
+            cy += (ring[j][1] + ring[i][1]) * f;
+        }
+        a *= 0.5;
+        if (Math.abs(a) < 1e-12) return null;
+        return { lng: cx / (6 * a), lat: cy / (6 * a), areaDeg: Math.abs(a) };
+    }
+    function holeInteriorPoint(ring, c) {
+        if (tpPointInRing([c.lng, c.lat], ring)) return [c.lng, c.lat];
+        var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        ring.forEach(function (p) {
+            if (p[0] < minX) minX = p[0];
+            if (p[0] > maxX) maxX = p[0];
+            if (p[1] < minY) minY = p[1];
+            if (p[1] > maxY) maxY = p[1];
+        });
+        var best = null, bd = Infinity;
+        for (var ix = 1; ix <= 3; ix++) {
+            for (var iy = 1; iy <= 3; iy++) {
+                var p2 = [minX + (maxX - minX) * ix / 4, minY + (maxY - minY) * iy / 4];
+                if (!tpPointInRing(p2, ring)) continue;
+                var d = tpDist(p2, [c.lng, c.lat]);
+                if (d < bd) { bd = d; best = p2; }
+            }
+        }
+        return best;
+    }
+    function collectHoles(polys) {
+        var out = [];
+        (polys || []).forEach(function (poly) {
+            for (var i = 1; i < poly.length; i++) {
+                var c = holeCentroid(poly[i]);
+                if (!c) continue;
+                var pt = holeInteriorPoint(poly[i], c);
+                if (!pt) continue;
+                var areaM2 = c.areaDeg * tpMetersPerLngDeg(c.lat) * TP_M_PER_LAT_DEG;
+                if (areaM2 < TP_HOLE_MIN_AREA_M2) continue;
+                out.push({ pt: pt, area: areaM2 });
+            }
+        });
+        out.sort(function (a, b) { return b.area - a.area; });
+        return out.slice(0, TP_MAX_HOLE_PROBES);
+    }
+
+    /* 对着洞心问导航：navSearch 已经统一做 leaveAt、方案过滤、逐线速度学习与未知线路
+     * 登记，这里不另写一套。洞心不是站点，不注册进 nodes、不写导航缓存——只要它把
+     * 「哪条线还没进网」的证据带回来就够；新线仍由 loadNavLines 补到本圈线网里。 */
+    function probeGeometryHoles(holes, cb) {
+        if (aborted()) { terminate(true); return; }
+        if (!AMap.Transfer || !searchCity || !holes.length) { cb(false); return; }
+        var seenBefore = {};
+        Object.keys(navLineSeen).forEach(function (q) { seenBefore[q] = 1; });
+        function linesSince(before) {
+            var arr = [];
+            Object.keys(navLineSeen).forEach(function (q) {
+                if (before[q] || routes[q] || queryState[q]) return;
+                var e = navLineSeen[q];
+                if (!e.dist) return;
+                arr.push({ q: q, nm: e.nm, mode: e.mode, dist: e.dist, n: e.n });
+            });
+            arr.sort(function (a, b) { return b.dist - a.dist || b.n - a.n; });
+            return arr;
+        }
+        function snapshot() {
+            var o = {};
+            Object.keys(navLineSeen).forEach(function (q) { o[q] = 1; });
+            return o;
+        }
+        var i = 0;
+        function next() {
+            if (aborted()) { terminate(true); return; }
+            if (i >= holes.length) {
+                var fresh = linesSince(seenBefore).slice(0, TP_HOLE_MAX_LINES);
+                if (!fresh.length) { cb(false); return; }
+                estMax = Math.max(estMax, calls + fresh.length + 1);
+                loadNavLines(fresh, function () {
+                    holeLoaded = fresh.filter(function (x) { return !!routes[x.q]; }).map(function (x) {
+                        return x.nm + '/' + (Math.round(x.dist / 100) / 10) + 'km';
+                    });
+                    cb(holeLoaded.length > 0);
+                });
+                return;
+            }
+            var h = holes[i++];
+            var d = {
+                lng: Math.round(h.pt[0] * 1e5) / 1e5,
+                lat: Math.round(h.pt[1] * 1e5) / 1e5,
+                areaKm2: Math.round(h.area / 10000) / 100,
+                lines: [],
+                min: null
+            };
+            holeDiag.push(d);
+            var beforeThis = snapshot();
+            navCalls++;
+            calls++;
+            report('探测等时圈空洞');
+            navSearch({ key: '__hole__' + i, lng: h.pt[0], lat: h.pt[1] }, function (sec, kind) {
+                if (aborted()) { terminate(true); return; }
+                d.min = isFinite(sec) ? Math.round(sec / 60) : null;
+                d.kind = kind || null;
+                d.lines = linesSince(beforeThis).map(function (x) { return x.nm; });
                 next();
             });
         }
@@ -2581,6 +2701,13 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             afterNav();
             return;
         }
+        /* 孔洞补线后的重算走的是第二遍口径（锚点地板 + timeScale/lineScales 都还在），
+         * 不再重复近失/线端补查，直接按新线网出几何；holeProbeDone 保证只做这一轮。 */
+        if (holeRerun) {
+            holeRerun = false;
+            finish();
+            return;
+        }
         if (navPass === 0) {
             /* 首遍收敛后先补查换乘线路（地铁 + 少量公交）。公交补查会写回新线路，
              * 必须清空 best 用内存线网重跑一遍，新线路才能真正参与松弛；没有补到
@@ -2721,6 +2848,25 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         // 覆盖只从「能下车的地方」辐射：起点步行盘 + 各可达站的剩余步行盘，不填线路走廊
         var polys = tpIsochronePolygons(origin, originR, stList);
         if (!polys || !polys.length) { terminate(false, '等时圈几何生成失败，请稍后重试'); return; }
+        /* 几何已成：先看有没有值得复查的大洞。探测本身不改变圈类型/起点/时段，只把
+         * 洞心导航发现的缺失线路补进本圈；补到线就重跑第二遍，没补到直接用原几何收尾。
+         * holeProbeDone 在进入异步前就置位，取消/失败都不会再触发第二轮。 */
+        if (!holeProbeDone) {
+            var holes = collectHoles(polys);
+            if (holes.length) {
+                holeProbeDone = true;
+                probeGeometryHoles(holes, function (loaded) {
+                    if (aborted()) return;
+                    if (loaded) {
+                        holeRerun = true;
+                        finishPass();
+                    } else {
+                        finish();
+                    }
+                });
+                return;
+            }
+        }
         // 按线路名计数（一条线的上下行是两个变体，别重复计）
         var routeCount = 0;
         Object.keys(routes).forEach(function (q) { if (routes[q].length) routeCount++; });

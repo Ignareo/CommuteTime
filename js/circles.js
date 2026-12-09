@@ -45,6 +45,7 @@ function tpAlgoSig() {
         TP_NAV_EDGE_AUDIT_MAX + '|' + TP_NAV_EDGE_AUDIT_NEAR + '|' +
         TP_NAV_CACHE_RECHECK_MAX + '|' +
         TP_NAV_BOUNDARY_AUDIT_MAX + '|' +
+        TP_HOLE_MIN_AREA_M2 + '|' + TP_MAX_HOLE_PROBES + '|' + TP_HOLE_MAX_LINES + '|' +
         TP_TARGET_GRACE_SEC + '|' + TP_STATION_RADIUS_PAD + '|' + TP_STATION_RADIUS_MIN + '|' +
         TP_MAX_AREA + '|' + TP_MAX_AREA_METRO + '|' + TP_AREA_RADIUS + '|' +
         TP_AREA_RADIUS_SPARSE + '|' + TP_AREA_SPARSE_STATIONS + '|' + TP_METRO_KEYWORD + '|' +
