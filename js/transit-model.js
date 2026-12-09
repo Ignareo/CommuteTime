@@ -485,7 +485,7 @@ var TP_BUS_AREA_RADIUS = 1000;
  * 赤峰路/富锦路/大柏树这些 6.8–7.5km 站，宝安公路会被挤到第 7。
  * 探测半径与该站剩余时间、下车后步行上限联动：min(stationWalkMax, 剩余时间×配速/绕行)，
  * 不另设上限，只留一个下限避免剩余时间极少时只搜到脚下。 */
-var TP_MAX_METRO_PROBE = 10;                     // 远端站名探测次数上限（不占区域检索预算）
+var TP_MAX_METRO_PROBE = 9;                      // 远端站名探测次数上限（不占区域检索预算）
 var TP_METRO_PROBE_MIN_M = 8000;                 // 远端带下限
 var TP_METRO_PROBE_NEAR_MIN_M = 3000;            // 短程带下限（3km 内由起点附近/区域检索覆盖）
 var TP_METRO_PROBE_NEAR_MAX_M = 6000;            // 短程带上限，与中环带下限接续
@@ -503,16 +503,16 @@ var TP_METRO_PROBE_MIN_RADIUS = 300;             // 探测半径下限
  * 不增加「搜索周边」（PlaceSearch.searchNearBy）的调用。 */
 var TP_MAX_PROBE_LINES = 2;
 var TP_PROBE_SCREEN = 6;                         // 每站最多预查站序的候选线路数（只花 LineSearch）
-/* 线端带：已加载轨道线的首末站单列 2 个探测名额。度假区/新城的地铁终点站 POI 地址
+/* 线端带：已加载轨道线的首末站单列 3 个探测名额。度假区/新城的地铁终点站 POI 地址
  * 常只写轨道线（上海 11 号线迪士尼写「(在建)21号线;11号线」），既过不了「挂线数 ≤1」
- * 的筛子，也挤不进「最早到的 10 个」；但它的接驳线（国际旅游度假区1路/浦东51路）
- * 是圈外片区唯一入口，不探就整片到不了（比斯特购物村酒店实测 60.1 分钟）。 */
-/* 线端带：已加载轨道线的首末站单列 2 个探测名额。度假区/新城的地铁终点站 POI 地址
- * 常只写轨道线（上海 11 号线迪士尼写「(在建)21号线;11号线」），既过不了「挂线数 ≤1」
- * 的筛子，也挤不进「最早到的 10 个」；按「离起点距离 × 剩余步行半径」降序取最远且
+ * 的筛子，也挤不进「最早到的 9 个」；按「离起点距离 × 剩余步行半径」降序取最远且
  * 还有时间走路的线端，才能探到国际旅游度假区1路/浦东51路（比斯特购物村酒店实测
- * 60.1 分钟）。 */
-var TP_METRO_PROBE_TERMINAL_CAP = 2;
+ * 60.1 分钟）。
+ * 第 3 个名额用于发现终点站旁的 BRT/中运量：这类线路（实测上海奉浦快线）只停地铁
+ * 终点站，按站数排序永远进不了预查名单，一旦线端名额把它挤掉就整条线缺席。探测站点
+ * POI 类型会写「快速公交站」，命中后在候选排序里置顶（见 probeLineFast）。
+ * 名额来自远端带 10→9 的腾挪，总探测站数不变，不增加「搜索周边」调用。 */
+var TP_METRO_PROBE_TERMINAL_CAP = 3;
 // 下车后步行盘半径上限：默认 900m，可由 config.yaml 的 station_walk_max_m 调整，
 // 但不得超过硬上限（几何栅格/圈面积会随半径平方增长，过大既失真又拖慢 marching squares）
 var TP_STATION_RADIUS_HARD_MAX = 2000;
@@ -822,6 +822,19 @@ function tpSpeedClassFor(cityKey, mode, name, type) {
         if (cls) return cls;
     }
     return tpSpeedClass(mode, name, type);
+}
+/* 高德 LineSearch 对 BRT/快速公交的 type 可能为空（实测上海奉浦快线 type=''、time=''），
+ * 名字里也不写「快速公交」，只写「XX快线」。不能仅凭「快线」判定（部分城市用它命名
+ * 站站停线路），再用平均站距兜底：奉浦快线 21.2km/13 区间≈1.6km，普通市区线通常
+ * 0.5~0.9km。命中后只影响建图先验，速度键仍按 BUS，导航学到的样本照样能回填。 */
+function tpBusExpressLikely(name, stops) {
+    if (!/快线|快速|BRT/i.test(tpStripTailParens(name))) return false;
+    if (!stops || stops.length < 3) return false;
+    var total = 0;
+    for (var i = 1; i < stops.length; i++) {
+        total += tpDist([stops[i - 1][1], stops[i - 1][2]], [stops[i][1], stops[i][2]]);
+    }
+    return total / (stops.length - 1) >= 1200;
 }
 function tpSpeedKeyInfo(cityKey, mode, name, type) {
     var nm = tpLineNorm(name, cityKey);

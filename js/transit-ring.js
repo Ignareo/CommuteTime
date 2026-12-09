@@ -30,7 +30,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     // 地铁站名探测：按站名补全周边公交站的线路表（不占区域检索预算）
     var metroProbeUsed = 0, metroProbeDone = false, metroProbeCacheHits = 0, metroProbeStopN = 0;
     var metroProbePicked = [], metroProbeLines = [], metroProbeDirty = false;
-    var metroProbeCandidatesDebug = [], probeScreenDebug = [], termCandidatesDebug = [];
+    var metroProbeCandidatesDebug = [], probeScreenDebug = [], termCandidatesDebug = [], probeFastDebug = [];
     var metroProbeCap = want === 'SUBWAY' ? 0 : TP_MAX_METRO_PROBE;
     var heap = tpMakeHeap();
     var kx = tpMetersPerLngDeg(origin[1]);
@@ -97,6 +97,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 used: metroProbeUsed, cap: metroProbeCap, cacheHits: metroProbeCacheHits,
                 picked: metroProbePicked, candidates: metroProbeCandidatesDebug,
                 screened: probeScreenDebug, lines: metroProbeLines, stops: metroProbeStopN,
+                fast: probeFastDebug,
                 term: termCandidatesDebug
             },
             horizon: Math.round(horizonSec / 60),
@@ -120,6 +121,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                             // 与圈同时段桶的样本数：为 0 说明这条线用的是其它时段的
                             // 速度或先验（公交已不再跨桶套用，见 tpSpeedInfoFromEntry）
                             bn: rt2.speedBucketN || 0,
+                            express: !!rt2.busExpress,
                             learned: !!rt2.learned
                         };
                     });
@@ -585,16 +587,24 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             // 学不到才退回该制式先验；同一线路不同变体（上下行）共用同一条记录。
             var info = routeSpeedInfo(m, v.n, q, v.t);
             var cls = info ? info.cls : tpSpeedClassFor(cityKey, m, v.n, v.t);
-            var spec = TP_SPEED_SPEC[cls] || TP_SPEED_SPEC[m] || TP_SPEED_SPEC.SUBWAY;
+            // 没有导航样本、但名字/站距像 BRT/快速公交时，按快速公交先验建图。
+            // 速度键仍用 cls（BUS），导航学到样本后 buildRoutes/refreshLearnedSpeeds
+            // 会优先采用 info，不会出现两套键。
+            var expressHint = !info && cls === 'BUS' && tpBusExpressLikely(v.n, stops);
+            var specCls = expressHint ? 'EXPRESSBUS' : cls;
+            var spec = TP_SPEED_SPEC[specCls] || TP_SPEED_SPEC[m] || TP_SPEED_SPEC.SUBWAY;
             var learned = !!info;
             // 没学到逐线速度时，先用同城同制式的逐线中位速度（零请求），
             // 仍没有足够样本才退回制式先验（磁浮再按线路名区分长沙/北京）
-            var spd = info ? info.speed : (tpCitySpeedPrior(cityKey, cls, departBucket) || tpSpeedPriorFor(cityKey, cls, v.n));
+            var spd = info ? info.speed
+                : (expressHint
+                    ? (tpCitySpeedPrior(cityKey, 'EXPRESSBUS', departBucket) || tpSpeedPriorFor(cityKey, 'EXPRESSBUS', v.n))
+                    : (tpCitySpeedPrior(cityKey, cls, departBucket) || tpSpeedPriorFor(cityKey, cls, v.n)));
             var wait = info ? info.wait : spec.wait;
             // 每过一个站间区间加一次停站/加减速罚时：运行速度相同、站距越小旅速越低。
             // 终点站停站不计入乘客乘车时间，relaxRoutes 里每趟车再减一次 dwell。
             var hopSec = info ? info.hop : spec.hop;
-            var dwellSec = tpSpeedDwellSec(cls);
+            var dwellSec = tpSpeedDwellSec(specCls);
             var vms = spd * 1000 / 3600;
             var keys = [], pos = [], cum = [], t = 0, prev = null, prevNp = null;
             for (var i = 0; i < stops.length; i++) {
@@ -617,7 +627,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             list.push({
                 id: q + '#' + list.length, name: v.n, type: v.t, mode: m, learned: learned, spd: spd,
                 hop: hopSec, dwell: dwellSec, wait: wait, waitLearned: !!(info && info.waitLearned),
-                speedClass: cls, speedN: info ? info.n : 0, speedBucketN: info ? (info.bucketN || 0) : 0,
+                speedClass: cls, busExpress: expressHint,
+                speedN: info ? info.n : 0, speedBucketN: info ? (info.bucketN || 0) : 0,
                 // 首末班：夜间圈不能把已停运的线路算成可达（LineSearch 已返回，零额外请求）
                 stime: v.stime || '', etime: v.etime || '',
                 keys: keys, pos: pos, cum: cum, path: path
@@ -2088,9 +2099,11 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         var chosen = chosenFar.concat(chosenMid, chosenNear);
         /* 线端带：已加载轨道线的首末站。不能按 node.lines 判「单线」——迪士尼站 POI
          * 地址写「(在建)21号线;11号线」，会把自己伪装成双线换乘站；按线路站序的首末站
-         * 识别才可靠。远端带先按最早到的 10 个挑，46 分钟的迪士尼排不进去，故线端单列
-         * 2 个名额，按「离起点距离 × 剩余步行半径」降序：距离远说明是度假区/新城末端，
-         * 剩余时间长说明接出去还能走远。国际旅游度假区1路/浦东51路只能从这里进网。 */
+         * 识别才可靠。远端带先按最早到的 9 个挑，46 分钟的迪士尼排不进去，故线端单列
+         * 3 个名额，按「离起点距离 × 剩余步行半径」降序：距离远说明是度假区/新城末端，
+         * 剩余时间长说明接出去还能走远。国际旅游度假区1路/浦东51路只能从这里进网。
+         * 第 3 个名额补进地铁终点站旁的 BRT（沈杜公路实测排第 3，只探 2 个永远漏掉
+         * 奉浦快线）；名额来自远端带 10→9 的腾挪，总探测站数不变。 */
         if (termCap) {
             var taken = {};
             chosen.forEach(function (c) { taken[c.key] = 1; });
@@ -2154,9 +2167,12 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         if (tpDist([n.lng, n.lat], [x.location.lng, x.location.lat]) > radius) return;
         var lines = probeBusLines(x.buslines ? (x.buslines || []).map(function (b) { return b && b.name; }) : poiLineNames(x));
         if (!lines.length) return;
+        // 站点 POI 的类型会写「快速公交站」，比线路名更可靠：奉浦快线的 LineSearch
+        // type 为空，只能靠这个标记在候选排序里压过一堆两站共挂的本地线。
+        var fast = /快速公交|BRT/i.test(String(x.type || '') + String(x.name || '')) ? 1 : 0;
         out.push([
             String(x.name || '').replace(/[（(]公交站[)）]$/, ''),
-            x.location.lng, x.location.lat, lines.slice(0, 12), src || 'n'
+            x.location.lng, x.location.lat, lines.slice(0, 12), src || 'n', fast
         ]);
     }
     /* StationSearch 与 PlaceSearch 会返回同一个站；不去掉重会让站数虚高，
@@ -2170,6 +2186,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             if (hit) {
                 // 同一个站可能同时被站名检索与周边补搜召回：保留「站名召回」这个更强的证据
                 if (x[4] === 's') hit[4] = 's';
+                // 快速公交标记也要合并：同一坐标先被普通检索收录时不能丢掉 BRT 证据
+                if (x[5]) hit[5] = 1;
                 return;
             }
             seen[k] = x;
@@ -2192,17 +2210,34 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         });
         return use;
     }
-    /* 候选排序：总站数 + 2 × 站名召回的同名站数。周边补搜的站只是弱证据——芦恒路
-     * 实测 1122路/浦东37路是「芦恒路枢纽站—附近小区」的环线，900m 内有 6 个站、却只有
-     * 1 个同名站；跨江的闵行12路只有 5 个站、其中 2 个同名站。旧口径只看总站数，
-     * 闵行12路排第三，2 个名额被前两条环线吃掉，整条线进不了网。这里只决定「先查谁」，
-     * 真正的取舍交给 probeReach（站序最远站）。 */
-    function probeLineScore(use, named, q) {
-        return (use[q] || 0) + 2 * (named[q] || 0);
+    /* 快速公交站上的线路：奉浦快线这种只挂 1 个站的跨区长线，按站数排序永远进不了
+     * 预查名单。站点类型已写「快速公交站」，比线路名更可靠，单独给高权重。 */
+    function probeLineFast(stops) {
+        var fast = {};
+        (stops || []).forEach(function (x) {
+            if (!x[5]) return;
+            (x[3] || []).forEach(function (ln) {
+                var q = lineQuery('bus', ln);
+                if (q) fast[q] = 1;
+            });
+        });
+        return fast;
     }
-    function rankProbeLines(fresh, use, named) {
+    /* 候选排序：总站数 + 2 × 站名召回的同名站数 + 快速公交线优先 + 快线名微调。
+     * 周边补搜的站只是弱证据——芦恒路实测 1122路/浦东37路是「芦恒路枢纽站—附近小区」
+     * 的环线，900m 内有 6 个站、却只有 1 个同名站；跨江的闵行12路只有 5 个站、其中
+     * 2 个同名站。旧口径只看总站数，闵行12路排第三，2 个名额被前两条环线吃掉。
+     * 现在还要保住「1 站挂 21km 的奉浦快线」：fast=1 直接置顶，名字含快线/快速/BRT
+     * 再加 4 分（老探测缓存没有 fast 字段时仍能进预查名单）。这里只决定「先查谁」，
+     * 真正的取舍交给 probeReach（站序最远站）。 */
+    function probeLineScore(use, named, fast, q) {
+        return (fast && fast[q] ? 100 : 0) +
+            (/(快线|快速|BRT)/i.test(q) ? 4 : 0) +
+            (use[q] || 0) + 2 * (named[q] || 0);
+    }
+    function rankProbeLines(fresh, use, named, fast) {
         return (fresh || []).slice().sort(function (a, b) {
-            return (probeLineScore(use, named, b) - probeLineScore(use, named, a)) ||
+            return (probeLineScore(use, named, fast, b) - probeLineScore(use, named, fast, a)) ||
                 ((use[b] || 0) - (use[a] || 0));
         });
     }
@@ -2341,7 +2376,9 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             tpProbeCachePut(cityKey, c.nm, c.lng, c.lat, c.radius, stops);
             metroProbeStopN += stops.length;
             var use = probeLineUse(stops), named = probeLineUse(stops, true);
-            var fresh = rankProbeLines(applyProbeStops(c.node, c.radius, stops), use, named);
+            var fast = probeLineFast(stops);
+            if (Object.keys(fast).length) probeFastDebug.push(c.nm + ':' + Object.keys(fast).join('/'));
+            var fresh = rankProbeLines(applyProbeStops(c.node, c.radius, stops), use, named, fast);
             if (fresh.length) loadProbeLines(fresh, c.node, next); else next();
         }
         function next() {
@@ -2355,7 +2392,9 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 metroProbeCacheHits++;
                 metroProbeStopN += cached.length;
                 var use0 = probeLineUse(cached), named0 = probeLineUse(cached, true);
-                var fresh0 = rankProbeLines(applyProbeStops(n, c.radius, cached), use0, named0);
+                var fast0 = probeLineFast(cached);
+                if (Object.keys(fast0).length) probeFastDebug.push(n.name + '(cache):' + Object.keys(fast0).join('/'));
+                var fresh0 = rankProbeLines(applyProbeStops(n, c.radius, cached), use0, named0, fast0);
                 if (fresh0.length) loadProbeLines(fresh0, c.node, next); else next();
                 return;
             }

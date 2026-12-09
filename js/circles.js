@@ -29,6 +29,7 @@ function tpAlgoSig() {
         String(poiKind) + '|' + String(poiLineNames) + '|' + String(poiAddressText) + '|' +
         String(groupStationPois) + '|' + String(stationGroupKey) + '|' + String(stationDisplayName) + '|' +
         JSON.stringify(TP_NAMED_LINES) + '|' + JSON.stringify(TP_LINE_QUERY_ALIAS) + '|' +
+        String(tpBusExpressLikely) + '|' +
         tpSpecialSig() + '|' +
         String(tpFilterLineVariants) + '|' + String(tpUcKey) + '|' + String(tpUcPhaseBlocked) + '|' +
         JSON.stringify(TP_SPEED_SPEC) + '|' + TP_SPEED_VER + '|' +
