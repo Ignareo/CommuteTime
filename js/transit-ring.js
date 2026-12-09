@@ -2546,6 +2546,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             var item = list[i++];
             var q = item.q;
             gapTried.push(q);
+            calls++;
+            report('编号补查');
             loadLineVariants(q, function (variants, reason) {
                 if (aborted()) { terminate(true); return; }
                 if (variants && variants.length) {

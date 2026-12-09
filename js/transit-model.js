@@ -718,6 +718,9 @@ function tpSpeedBeginCircle() {
     tpCityWaitCache = {};
     tpCityPriorCache = {};
 }
+/* 设计约定（勿改成「结束后合并回基线」）：每个圈的逐线速度、线路/站点发现、
+ * 导航与探测结果都是独立副本，结束即整体丢弃，不回写 localStorage。
+ * 导航缓存一旦跨圈复用，A 圈的锚点/偏差会直接改变 B 圈几何，无法复现。 */
 function tpSpeedEndCircle() {
     if (!tpSpeedLocalDepth) return;
     if (--tpSpeedLocalDepth > 0) return;
@@ -1258,13 +1261,13 @@ function tpDepartPickBucket() {
 }
 /* 时段桶 + 钉住时刻 → 缓存键/几何签名里的时段片段。钉住时才带 @HH:mm：
  * 不同分钟各自成键，精度不被别时刻的样本抹平。
- * 夜间「现在出发」按小时隔离（wd-night@h23）：末班/首班/夜班车间隔差异极大，
- * 整夜共用一个桶会让 23:30 的无解/慢班样本被 06:00 的圈复用。白天班次密度稳定，
- * 保持裸桶以兼容旧缓存。 */
+ * 夜间「现在出发」按小时隔离（wd-night@h23 / we@h23）：末班/首班/夜班车间隔差异极大，
+ * 整夜共用一个桶会让 23:30 的结果被 06:00 的圈复用。白天班次密度稳定，
+ * 保持裸桶以兼容旧缓存。这里只改缓存键，不改建图算法。 */
 function tpDepartTag(bucket, pin) {
     var b = bucket || tpDepartBucket();
     if (pin) return b + '@' + pin;
-    if (b === 'wd-night') return b + '@h' + ('0' + new Date().getHours()).slice(-2);
+    if (b === 'wd-night' || b === 'we') return b + '@h' + ('0' + new Date().getHours()).slice(-2);
     return b;
 }
 /* 钉住时段的出发日期：最近一个「星期几符合且时刻还没过」的日子。
