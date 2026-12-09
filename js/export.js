@@ -2,8 +2,11 @@
 /* 圈口径摘要：写入 GeoJSON/CSV，导出文件单独打开也能看出数据源、出发时段与步行上限 */
 function circleSpecText(c) {
     var source = c.dataMode === 'precise' ? '实时线网'
-        : ((c.mode === 'walk' || c.mode === 'ride') ? (c.approx ? '近似' : '精确') : '高德到达圈');
-    var depart = c.departPin ? c.departPin : (c.departBucket || '现在出发');
+        : ((c.mode === 'walk' || c.mode === 'ride') ? (c.approx ? '近似' : '精确')
+            : (String(c.mode || '').indexOf('mapbox-') === 0 ? 'Mapbox 等时圈' : '高德到达圈'));
+    // 导出给外部看：写中文口径而不是内部时段键（wd-am 等）
+    var depart = c.departPin ? ((tpDepartLabel(c.departBucket) || '') + ' ' + c.departPin).trim()
+        : (tpDepartLabel(c.departBucket) || '现在出发');
     var walk = c.stationWalkMax ? (c.stationWalkMax + 'm') : '默认';
     return source + '；出发 ' + depart + '；下车后步行≤' + walk;
 }
@@ -35,7 +38,8 @@ function exportGeoJSON() {
                 depart_pin: c.departPin || '', station_walk_max_m: c.stationWalkMax || 0,
                 created_at: c.createdAt || 0, spec: circleSpecText(c),
                 area_m2: Math.round(c.areaM2 != null ? c.areaM2 : circleAreaM2(c)),
-                center: comp ? [comp.lnglat.lng, comp.lnglat.lat] : null,
+                center: comp ? (toWGS ? gcj02towgs84(comp.lnglat.lng, comp.lnglat.lat)
+                    : [comp.lnglat.lng, comp.lnglat.lat]) : null,
                 center_name: comp ? comp.name : null
             },
             geometry: { type: 'MultiPolygon', coordinates: polys }
@@ -171,6 +175,7 @@ function applyState(state, merge) {
     if (!state || typeof state !== 'object' || state.v !== 4 ||
         !Array.isArray(state.companies) || !Array.isArray(state.circles)) return res;
     // 交集/差集开关先恢复：圈是异步加载的，每个圈加载完 afterCirclesChanged 都会重算
+    var prevIntersect = intersectOnly, prevDiff = diffOnly;
     if (state.intersectOnly !== undefined) {
         intersectOnly = !!state.intersectOnly;
         document.getElementById('onlyIntersect').checked = intersectOnly;
@@ -179,16 +184,19 @@ function applyState(state, merge) {
         diffOnly = !!state.diffOnly;
         document.getElementById('onlyDiff').checked = diffOnly;
     }
+    var switchesChanged = (intersectOnly !== prevIntersect) || (diffOnly !== prevDiff);
 
     // 起点：merge 时按坐标（5 位小数）匹配已有起点并复用其 id，否则新建并建立 包内id→新id 映射
     var idMap = {}, lastAdded = null;
     (state.companies || []).forEach(function (c) {
-        if (!c || !isFinite(c.lng) || !isFinite(c.lat) || Math.abs(c.lat) > 90 || Math.abs(c.lng) > 180) {
+        // 全局 isFinite 会放行数字字符串，后面 .toFixed 会抛错：先统一转成数字
+        var lng = c ? Number(c.lng) : NaN, lat = c ? Number(c.lat) : NaN;
+        if (!isFinite(lng) || !isFinite(lat) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
             res.skipped++; res.invalid++;
             return;
         }
         if (merge) {
-            var exist = null, key = c.lng.toFixed(5) + ',' + c.lat.toFixed(5);
+            var exist = null, key = lng.toFixed(5) + ',' + lat.toFixed(5);
             Object.keys(companies).forEach(function (k) {
                 if (!exist && coordKey(companies[k].lnglat) === key) exist = companies[k];
             });
@@ -196,7 +204,7 @@ function applyState(state, merge) {
         }
         var nm = isLegacyMapClickName(c.name) ? nextDefaultOriginName() : (c.name || nextDefaultOriginName());
         // 恢复/导入的起点城市已随状态保存：不逐点居中、不重复请求逆地理
-        var added = addCompany(new AMap.LngLat(c.lng, c.lat), nm, true, null, { noCenter: true, city: c.city });
+        var added = addCompany(new AMap.LngLat(lng, lat), nm, true, null, { noCenter: true, city: c.city });
         idMap[c.id] = added.id;
         lastAdded = added;
         res.addedCompanies++;
@@ -214,7 +222,9 @@ function applyState(state, merge) {
     var existingSigs = {};
     if (merge) {
         circles.forEach(function (c) {
-            if (c.geomSig && !sigIsStale(c.geomSig)) existingSigs[c.geomSig] = true;
+            if (c.geomSig && !sigIsStale(c.geomSig)) {
+                existingSigs[c.geomSig] = { circle: c, hasGeom: !!(c.polygons && c.polygons.length) };
+            }
         });
     }
     var savedCircles = state.circles || [];
@@ -223,15 +233,34 @@ function applyState(state, merge) {
     savedCircles.forEach(function (c) {
         if (!c) return;
         var cid = idMap[c.companyId];
-        if (!cid) { res.skipped++; res.invalid++; return; }   // 起点缺失（包内脏数据）
+        if (!cid || typeof c.mode !== 'string' || !c.mode || !isFinite(Number(c.minutes))) {
+            res.skipped++; res.invalid++; return;   // 起点缺失/圈字段异常（包内脏数据）
+        }
         var dataMode = (c.dataMode === 'precise') ? 'precise' : 'legacy';
         // 几何以圈保存时的签名为键；重算签名会跨版本 miss，反而把内置几何作废。
         // 无签名/已知坏签名的圈直接跳过，不再按当前参数生成「假命中」的待计算圈。
         var sig = sigIsStale(c.geomSig) ? '' : (c.geomSig || '');
         if (!sig) { res.skipped++; res.noSig++; return; }
         if (merge) {
-            if (existingSigs[sig]) { res.skipped++; res.duplicate++; return; }
-            existingSigs[sig] = true;
+            var ex = existingSigs[sig];
+            if (ex && ex.hasGeom) { res.skipped++; res.duplicate++; return; }
+            if (ex) {
+                // 本地同签名圈还是「待计算」：包内几何已并入缓存时就地补齐，
+                // 否则只保留本地那一个，避免重复排队
+                var polys = fetchGeom(sig);
+                if (polys && polys.length) {
+                    ex.circle.polygons = polys;
+                    polys.forEach(function (p) { addPolygonOverlay(ex.circle, p); });
+                    refreshCircleLabel(ex.circle);
+                    batchOverlays = ex.circle.overlays;
+                    batchCount++;
+                    res.hit++;
+                }
+                existingSigs[sig] = { circle: ex.circle, hasGeom: !!(polys && polys.length) };
+                res.skipped++; res.duplicate++;
+                return;
+            }
+            existingSigs[sig] = { circle: null, hasGeom: false };
         }
         var opts = { color: c.color, dataMode: dataMode, geomSig: sig, departBucket: c.departBucket || '', departPin: c.departPin || '' };
         if (c.createdAt) opts.createdAt = c.createdAt;
@@ -269,7 +298,8 @@ function applyState(state, merge) {
             if (c.visible === false) nc1.visible = false;
         }
     });
-    if (batchCount || pending) {
+    // 即使全部圈重复被跳过，开关变化也要重算交集/差集，否则勾选与实际显示不一致
+    if (batchCount || pending || switchesChanged) {
         if (batchOverlays && batchOverlays.length) {
             try { map.setFitView(batchOverlays, false, fitAvoid()); } catch (e) { /* ignore */ }
         }
@@ -464,9 +494,16 @@ function onImportPackage() {
         toast('方案包导入失败：' + (lastPackageError || '请确认文本完整'), 5000);
         return;
     }
+    var geomN, res;
+    try {
+        geomN = mergeGeomCache(state.geom);
+        res = applyState(state, true);
+    } catch (e) {
+        // 脏数据可能在部分应用后才抛错：保留弹窗让用户重试，并明确告知失败
+        toast('方案包导入失败：数据字段异常', 5000);
+        return;
+    }
     hidePkgModal();
-    var geomN = mergeGeomCache(state.geom);
-    var res = applyState(state, true);
     setTimeout(function () {
         saveState();
         var reasons = [];
