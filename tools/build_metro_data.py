@@ -233,10 +233,13 @@ def load_lines(stations_all_path: Path, city: str, nodes: dict[str, dict], group
     if not stations_all_path.is_file():
         return [], 0
 
-    by_line_name: dict[tuple[str, str], str] = {}
+    # 支线/主线的 line_order 可能相同而 line_label 不同：按 (order, label) 分开建线，
+    # 否则行序拼接会把支线接在主线尾部，画出并不存在的长折线。
+    by_line_key: dict[tuple[str, str, str], str] = {}
     label_by_order: dict[str, str] = {}
     for key, node in nodes.items():
-        by_line_name[(node["line_order"], node["name"])] = key
+        pair = (node["line_order"], node["line_label"])
+        by_line_key[(pair[0], pair[1], node["name"])] = key
         label_by_order.setdefault(node["line_order"], node["line_label"])
     node_group: dict[str, str] = {}
     for g in groups:
@@ -247,49 +250,66 @@ def load_lines(stations_all_path: Path, city: str, nodes: dict[str, dict], group
     lines: list[dict] = []
     missing = 0
 
-    def flush(order: str, names: list[str]) -> None:
+    def flush(order: str, label: str, names: list[str]) -> None:
         nonlocal missing
         seq: list[str] = []
+
+        def emit() -> None:
+            nonlocal missing
+            if len(seq) < 2:
+                missing += len(seq)
+                return
+            text = label or label_by_order.get(order, order)
+            lines.append({"label": text, "color": colors.get(text, DEFAULT_LINE_COLOR), "groups": seq[:]})
+
         for name in names:
-            key = by_line_name.get((order, name))
+            key = by_line_key.get((order, label, name))
+            if key is None and not label:
+                # 旧 schema 没有 line_label：只按 (order, 站名) 唯一匹配
+                cands = [v for (o, _l, n), v in by_line_key.items() if o == order and n == name]
+                key = cands[0] if len(cands) == 1 else None
             gid = node_group.get(key) if key else None
             if gid is None:
                 missing += 1
                 continue
-            if not seq or seq[-1] != gid:   # 去重，保序
-                seq.append(gid)
-        if len(seq) < 2:
-            missing += len(seq)
-            return
-        label = label_by_order.get(order, order)
-        lines.append({"label": label, "color": colors.get(label, DEFAULT_LINE_COLOR), "groups": seq})
+            if seq and seq[-1] == gid:   # 去重，保序
+                continue
+            if gid in seq:
+                # 回到已走过的站（支线折返/环线闭合）：另起一段，不画穿越全线的假直线
+                emit()
+                seq = []
+            seq.append(gid)
+        emit()
 
     # 两种 schema：上海 root 输出 {line, station_id, station_name}；
     # 厦门等分城市输出 {line_order, line_label, station_id, station_slug, station_name, source_key}
-    if not stations_all_path.is_file():
-        return [], 0
     with stations_all_path.open(newline="", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
         fieldnames = reader.fieldnames or []
         if "line_order" in fieldnames:
-            col_order, col_name = "line_order", "station_name"
+            col_order = "line_order"
         elif "line" in fieldnames:
-            col_order, col_name = "line", "station_name"
+            col_order = "line"
         else:
             return [], 0
-        csv_rows = [(row[col_order].strip(), row[col_name].strip()) for row in reader]
+        col_label = "line_label" if "line_label" in fieldnames else ""
+        csv_rows = [
+            (row[col_order].strip(), (row.get(col_label) or "").strip() if col_label else "", row["station_name"].strip())
+            for row in reader
+        ]
 
-    current_order: str | None = None
+    current: tuple[str, str] | None = None
     current_names: list[str] = []
-    for order, name in csv_rows:
-        if current_order is None:
-            current_order = order
-        elif order != current_order:
-            flush(current_order, current_names)
-            current_order, current_names = order, []
+    for order, label, name in csv_rows:
+        key = (order, label)
+        if current is None:
+            current = key
+        elif key != current:
+            flush(current[0], current[1], current_names)
+            current, current_names = key, []
         current_names.append(name)
-    if current_order is not None:
-        flush(current_order, current_names)
+    if current is not None:
+        flush(current[0], current[1], current_names)
     return lines, missing
 
 
@@ -344,11 +364,11 @@ def main() -> int:
         json.dumps({"groups": groups}, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    if lines:
-        (output_dir / "lines.json").write_text(
-            json.dumps({"lines": lines}, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+    # 无条件重写：输入缺 stations_all.csv / 列不识别时也要清掉上一次残留的旧折线
+    (output_dir / "lines.json").write_text(
+        json.dumps({"lines": lines}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
     for group_id, dest in rows.items():
         (rows_dir / f"{group_id}.json").write_text(
             json.dumps({"t": dest}, ensure_ascii=False) + "\n",
@@ -376,8 +396,7 @@ def main() -> int:
 
     print(f"{args.city_name}: {len(groups)} 组 / {len(nodes)} 节点 / {pair_count} 组间对"
           f"（未解析节点 {len(unresolved)} 个）-> {output_dir}")
-    if lines:
-        print(f"线路折线 {len(lines)} 条（缺站点 {line_missing} 个）-> {output_dir / 'lines.json'}")
+    print(f"线路折线 {len(lines)} 条（缺站点 {line_missing} 个）-> {output_dir / 'lines.json'}")
     return 0
 
 
