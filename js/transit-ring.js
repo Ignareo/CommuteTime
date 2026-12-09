@@ -1263,6 +1263,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     function probeGeometryHoles(holes, cb) {
         if (aborted()) { terminate(true); return; }
         if (!AMap.Transfer || !searchCity || !holes.length) { cb(false); return; }
+        estMax = Math.max(estMax, calls + holes.length + TP_HOLE_MAX_LINES + 1);
         var seenBefore = {};
         Object.keys(navLineSeen).forEach(function (q) { seenBefore[q] = 1; });
         function linesSince(before) {

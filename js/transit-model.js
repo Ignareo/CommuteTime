@@ -441,8 +441,10 @@ var TP_MAX_NAV_LINES = 8;
  * 又只查起点附近。这里直接对着洞心问几次导航，用真实方案把缺失线路带出来；导航额度相对
  * 充裕，且不增加任何「搜索周边」请求。只探测足够大的洞，避免把水面/小缝隙都算成线索。 */
 var TP_HOLE_MIN_AREA_M2 = 180000;                 // 0.18 km² 以下不查
-var TP_MAX_HOLE_PROBES = 5;                       // 大洞最多问 5 次
-var TP_HOLE_MAX_LINES = 4;                        // 孔洞补查最多补 4 条新线
+/* 每个洞只发 1 次 Transfer（导航额度，不碰搜索周边）；真发现新线后再走 LineSearch。
+ * 探测洞数与补线数分别限死在 30，彼此独立：多探洞不会额外多花线路检索。 */
+var TP_MAX_HOLE_PROBES = 30;                      // 大洞最多问 30 次
+var TP_HOLE_MAX_LINES = 30;                       // 孔洞补查最多补 30 条新线
 // 逐线修正因子的钳制区间（作用在乘车时间上，接驳/候车仍用全局偏差）
 var TP_LINE_BIAS_MIN = 0.7;
 var TP_LINE_BIAS_MAX = 1.6;
