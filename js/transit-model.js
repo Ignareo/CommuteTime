@@ -545,9 +545,9 @@ var TP_STATION_RADIUS_MIN = 120;
 var TP_TARGET_GRACE_SEC = 30;
 var TP_STATION_RADIUS_PAD = 40;
 /* 子圈：复用一次实时圈计算的到站表，按更短目标时长重新截断站点、收窄步行盘。
- * 纯 CPU、零高德请求；最多 8 条，够覆盖 10/20/…/50 这类常见组合，
+ * 纯 CPU、零高德请求；最多 60 条，够覆盖 10/20/…/50 这类常见组合，
  * 避免用户把步长设成 1 分钟时画出几十条几何。 */
-var TP_SUB_RING_MAX = 8;
+var TP_SUB_RING_MAX = 60;
 var TP_GRID_CELL = 100;
 var TP_GRID_MAX_CELLS = 300000;
 /* 米↔度的近似换算（经纬度以度为单位）：纬向每度约 110540m，经向还要乘 cos(纬度)。 */
