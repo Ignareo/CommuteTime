@@ -1812,6 +1812,43 @@ function tpPointInRing(pt, ring) {
     return inside;
 }
 
+function tpRingCentroid(ring) {
+    var a = 0, cx = 0, cy = 0;
+    for (var i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+        var f = ring[j][0] * ring[i][1] - ring[i][0] * ring[j][1];
+        a += f;
+        cx += (ring[j][0] + ring[i][0]) * f;
+        cy += (ring[j][1] + ring[i][1]) * f;
+    }
+    a *= 0.5;
+    if (Math.abs(a) < 1e-12) return null;
+    return { lng: cx / (6 * a), lat: cy / (6 * a), areaDeg: Math.abs(a) };
+}
+
+function tpInteriorPoint(ring, c, grids) {
+    if (tpPointInRing([c.lng, c.lat], ring)) return [c.lng, c.lat];
+    var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    ring.forEach(function (p) {
+        if (p[0] < minX) minX = p[0];
+        if (p[0] > maxX) maxX = p[0];
+        if (p[1] < minY) minY = p[1];
+        if (p[1] > maxY) maxY = p[1];
+    });
+    for (var g = 0; g < grids.length; g++) {
+        var best = null, bd = Infinity, n = grids[g];
+        for (var ix = 1; ix < n; ix++) {
+            for (var iy = 1; iy < n; iy++) {
+                var pt = [minX + (maxX - minX) * ix / n, minY + (maxY - minY) * iy / n];
+                if (!tpPointInRing(pt, ring)) continue;
+                var d = tpDist(pt, [c.lng, c.lat]);
+                if (d < bd) { bd = d; best = pt; }
+            }
+        }
+        if (best) return best;
+    }
+    return null;
+}
+
 // 大环作外环，落在其内部且不在已有洞里的环作洞；洞中环再作独立外环
 function tpRingsToPolygons(rings) {
     var items = rings.map(function (r) {
