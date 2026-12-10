@@ -93,29 +93,10 @@ function boundsOfCircle(c) {
  * 单页 50 + 最多 8 页（400 条）比原来 25×12（300 条）覆盖更多、请求少三成——
  * 这是纯搜索配额的消耗，跟建圈共用同一个每日上限。 */
 function rectSearchPaged(bounds, page, acc, ctrl, done) {
-    var ps = new AMap.PlaceSearch({
-        type: '120300|120301|120302|120303',
-        pageSize: TP_AREA_PAGE,
-        pageIndex: page,
-        extensions: 'base'
-    });
-    amapRequest('圈内地点检索', {
-        run: function (cb) { ps.searchInBounds('', bounds, cb); },
-        isSuccess: function (s, result) {
-            return s === 'complete' && !!(result && result.poiList && result.poiList.pois && result.poiList.pois.length);
-        },
-        onDone: function (status, result) {
-            if (ctrl && ctrl.aborted) return;   // 取消后不再翻页，省下剩余检索配额
-            if (status === 'success') {
-                acc = acc.concat(result.poiList.pois);
-                if (result.poiList.pois.length >= TP_AREA_PAGE && page < 8) {
-                    setTimeout(function () { rectSearchPaged(bounds, page + 1, acc, ctrl, done); }, 200);
-                    return;
-                }
-            }
-            done(acc);
-        }
-    });
+    pagedPlaceSearch('圈内地点检索', '120300|120301|120302|120303', 'base', 8,
+        function (ps, cb) { ps.searchInBounds('', bounds, cb); },
+        function (s, r) { return s === 'complete' && !!(r && r.poiList && r.poiList.pois && r.poiList.pois.length); },
+        ctrl, page, acc, done);
 }
 
 /* 导入：3 次/秒限流仍可能失败，首轮结束后对全部未定位项自动重试一次；

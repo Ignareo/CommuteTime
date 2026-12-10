@@ -492,8 +492,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     }
 
     /* 线路名 → LineSearch（站序 + 折线），按「城市|线路名」缓存。
-     * 缓存命中与新响应都走 tpFilterLineVariants：旧版本可能已经把在建 20 号线写进缓存，
-     * 只拦新请求等于继续沿用错误线网。opts.gap 仅由编号缺口补查传入。 */
+     * 缓存命中与新响应都走 tpFilterLineVariants，避免在建线路混入线网。
+     * opts.gap 仅由编号缺口补查传入。 */
     function loadLineVariants(q, cb, opts) {
         var gap = !!(opts && opts.gap);
         // 专名线路的查询串可能与规范名不同（资阳线、机场线、S1、S4号线…）
@@ -506,16 +506,10 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         }
         var hit = tpLineCache.get(ck);
         if (hit) {
-            /* 旧缓存没有 v/stime 字段，盲查时无法判断是否在运营：删掉重查一次
-             * （每条线一次）。新缓存带 v:2，按存储的首末班字段过滤即可。 */
-            if (gap && hit.length && !(hit[0] && hit[0].v >= 2)) {
-                hit = null;
-            } else {
-                var f0 = tpFilterLineVariants(cityKey, q, hit, gap, false);
-                noteRejected(f0);
-                cb(f0.list.length ? f0.list : null, 'filtered');
-                return;
-            }
+            var f0 = tpFilterLineVariants(cityKey, q, hit, gap, false);
+            noteRejected(f0);
+            cb(f0.list.length ? f0.list : null, 'filtered');
+            return;
         }
         if (!AMap.LineSearch || !searchCity) { cb(null, 'error'); return; }
         amapRequest('线路查询', {
@@ -538,8 +532,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                         n: String(it.name || q),
                         t: String(it.type || ''),
                         s: stops.map(function (x) { return [x.name, x.location[0], x.location[1]]; }),
-                        p: normalizeLinePath(it.path) || [],
-                        v: 2
+                        p: normalizeLinePath(it.path) || []
                     };
                     // 只存有值的字段，控制 160 条线路缓存的体积
                     if (it.status !== undefined && it.status !== null) v.st = it.status;
@@ -1162,15 +1155,16 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
 
     /* 未知线路按累计乘车距离取前几个补查；只在导航阶段结束后执行一次。
      * 不占首遍的地铁/公交线路额度——这是复核给出的强证据，额度单列并设小上限。 */
-    function navExtraLines() {
+    function navLineCandidates(onlyUnloaded, limit) {
         var arr = [];
         Object.keys(navLineSeen).forEach(function (q) {
+            if (onlyUnloaded && (routes[q] || queryState[q])) return;
             var e = navLineSeen[q];
             if (!e.dist) return;
             arr.push({ q: q, nm: e.nm, mode: e.mode, dist: e.dist, n: e.n });
         });
         arr.sort(function (a, b) { return b.dist - a.dist || b.n - a.n; });
-        return arr.slice(0, TP_MAX_NAV_LINES);
+        return limit ? arr.slice(0, limit) : arr;
     }
 
     /* 导航补进来的新线路在第二遍里才有估值，之前没有复核机会。第二遍收敛后，
@@ -1227,45 +1221,13 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
      * 洞内没有任何可达站的步行盘——它既可能是水面，也可能是「缺一条接驳线」。面积阈值
      * 把水面边角的小洞滤掉，按面积取前几个；洞心用多边形质心，凹洞质心落在洞外时退到
      * 包围盒网格里最靠近质心的内点，保证导航目的地确实在洞里。 */
-    function holeCentroid(ring) {
-        var a = 0, cx = 0, cy = 0;
-        for (var i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-            var f = ring[j][0] * ring[i][1] - ring[i][0] * ring[j][1];
-            a += f;
-            cx += (ring[j][0] + ring[i][0]) * f;
-            cy += (ring[j][1] + ring[i][1]) * f;
-        }
-        a *= 0.5;
-        if (Math.abs(a) < 1e-12) return null;
-        return { lng: cx / (6 * a), lat: cy / (6 * a), areaDeg: Math.abs(a) };
-    }
-    function holeInteriorPoint(ring, c) {
-        if (tpPointInRing([c.lng, c.lat], ring)) return [c.lng, c.lat];
-        var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-        ring.forEach(function (p) {
-            if (p[0] < minX) minX = p[0];
-            if (p[0] > maxX) maxX = p[0];
-            if (p[1] < minY) minY = p[1];
-            if (p[1] > maxY) maxY = p[1];
-        });
-        var best = null, bd = Infinity;
-        for (var ix = 1; ix <= 3; ix++) {
-            for (var iy = 1; iy <= 3; iy++) {
-                var p2 = [minX + (maxX - minX) * ix / 4, minY + (maxY - minY) * iy / 4];
-                if (!tpPointInRing(p2, ring)) continue;
-                var d = tpDist(p2, [c.lng, c.lat]);
-                if (d < bd) { bd = d; best = p2; }
-            }
-        }
-        return best;
-    }
     function collectHoles(polys) {
         var out = [];
         (polys || []).forEach(function (poly) {
             for (var i = 1; i < poly.length; i++) {
-                var c = holeCentroid(poly[i]);
+                var c = tpRingCentroid(poly[i]);
                 if (!c) continue;
-                var pt = holeInteriorPoint(poly[i], c);
+                var pt = tpInteriorPoint(poly[i], c, [4]);
                 if (!pt) continue;
                 var areaM2 = c.areaDeg * tpMetersPerLngDeg(c.lat) * TP_M_PER_LAT_DEG;
                 if (areaM2 < TP_HOLE_MIN_AREA_M2) continue;
@@ -1313,19 +1275,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         /* 已见、但还没加载/没查过的线路：不能因为「上一阶段见过」就跳过——常规导航
          * 只加载 TP_MAX_NAV_LINES 条，其余的都留在这里；孔洞探针正是把这些线捞回来的
          * 兜底。`before` 只用于单洞诊断，不参与可加载集合。 */
-        function pendingLines() {
-            var arr = [];
-            Object.keys(navLineSeen).forEach(function (q) {
-                if (routes[q] || queryState[q]) return;
-                var e = navLineSeen[q];
-                if (!e.dist) return;
-                arr.push({ q: q, nm: e.nm, mode: e.mode, dist: e.dist, n: e.n });
-            });
-            arr.sort(function (a, b) { return b.dist - a.dist || b.n - a.n; });
-            return arr;
-        }
         function linesSince(before) {
-            return pendingLines().filter(function (x) { return !before[x.q]; });
+            return navLineCandidates(true, 0).filter(function (x) { return !before[x.q]; });
         }
         function snapshot() {
             var o = {};
@@ -1342,7 +1293,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                  * 按「尝试数」而不是「成功数」计——查不到的线路会写 queryState='failed'
                  * 不再重试，但不该把额度省给下一轮，否则多轮下来总请求仍会超。 */
                 var room = TP_HOLE_MAX_LINES - holeLineTried;
-                var fresh = room > 0 ? pendingLines().slice(0, room) : [];
+                var fresh = room > 0 ? navLineCandidates(true, room) : [];
                 // 没补到新线也可能补到了方案内的公交站：这些 navMid 必须进第二遍，
                 // 否则 57 分钟的真实方案只停在调试里，几何还是原来的洞。
                 if (!fresh.length) { cb(anchorsNow > 0); return; }
@@ -2062,7 +2013,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
          * 必须等第二遍展开后才能参与边界判断；放在这里也让近失分组看到它们。 */
         if (!navLinesDone) {
             navLinesDone = true;
-            var extra = navExtraLines();
+            var extra = navLineCandidates(false, TP_MAX_NAV_LINES);
             if (extra.length) {
                 estMax = Math.max(estMax, calls + extra.length + 1);
                 loadNavLines(extra, afterNav);
@@ -2619,15 +2570,13 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     var gapDone = false, gapTried = [], gapLoaded = [], gapSkipped = [];
     function metroMaxCached() {
         var e = tpMetroMax[cityKey];
-        /* v:2 = 新口径：n 是「已经探测到的最大编号」，不是「已加载最大编号」。
-         * 旧缓存没有版本号，18 号线曾被在建过滤误杀后把上限钉在 14/17，之后 30 天不再补查 18。 */
-        if (e && e.v >= 2 && e.n > 0 && Date.now() - (e.t || 0) < TP_METRO_MAX_TTL) return e;
+        if (e && e.n > 0 && Date.now() - (e.t || 0) < TP_METRO_MAX_TTL) return e;
         return null;
     }
     function metroMaxEntry() {
         var e = tpMetroMax[cityKey];
-        if (!e || e.v < 2 || Date.now() - (e.t || 0) > TP_METRO_MAX_TTL) {
-            e = tpMetroMax[cityKey] = { n: 0, v: 2, none: {}, t: Date.now() };
+        if (!e || Date.now() - (e.t || 0) > TP_METRO_MAX_TTL) {
+            e = tpMetroMax[cityKey] = { n: 0, none: {}, t: Date.now() };
         }
         return e;
     }

@@ -44,7 +44,7 @@ function tpAlgoSig() {
         String(tpBusExpressLikely) + '|' +
         tpSpecialSig() + '|' +
         String(tpFilterLineVariants) + '|' + String(tpUcKey) + '|' + String(tpUcPhaseBlocked) + '|' +
-        JSON.stringify(TP_SPEED_SPEC) + '|' + TP_SPEED_VER + '|' +
+        JSON.stringify(TP_SPEED_SPEC) + '|' +
         TP_NAV_CAP_MAX + '|' + TP_NAV_REFINE_CAP + '|' + TP_NAV_CAL_MAX + '|' +
         TP_NAV_REFINE_PER_LINE + '|' + TP_LINE_BIAS_MIN + '|' + TP_LINE_BIAS_MAX + '|' +
         TP_MAX_NAV_LINES + '|' + TP_MAX_BUS_AREA + '|' + TP_BUS_AREA_RATIO + '|' + TP_BUS_AREA_RADIUS + '|' +
@@ -969,47 +969,6 @@ function onSubStepChange(c, inp) {
 /* ============ 孔洞面积标注 ============
  * 圈几何里 poly[0] 是外环，poly[1..] 是洞。这里只读 polygons 算面积/质心，
  * 不改变几何、不触发重算；标记随勾选、交集/差集模式、删除和换色统一重建。 */
-function holeRingCentroid(ring) {
-    var a = 0, cx = 0, cy = 0;
-    for (var i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-        var f = ring[j][0] * ring[i][1] - ring[i][0] * ring[j][1];
-        a += f;
-        cx += (ring[j][0] + ring[i][0]) * f;
-        cy += (ring[j][1] + ring[i][1]) * f;
-    }
-    a *= 0.5;
-    if (Math.abs(a) < 1e-12) return null;
-    return { lng: cx / (6 * a), lat: cy / (6 * a) };
-}
-
-// 凹洞的质心可能落在洞外：退到包围盒网格里找最靠近质心的内点。
-// 细长/凹形洞在 3×3 上可能一个内点都碰不到，逐级加密到 5×5、9×9、17×17。
-function holeLabelPoint(ring, c) {
-    if (pointInRing([c.lng, c.lat], ring)) return [c.lng, c.lat];
-    var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-    ring.forEach(function (p) {
-        if (p[0] < minX) minX = p[0];
-        if (p[0] > maxX) maxX = p[0];
-        if (p[1] < minY) minY = p[1];
-        if (p[1] > maxY) maxY = p[1];
-    });
-    var grids = [3, 5, 9, 17];
-    for (var g = 0; g < grids.length; g++) {
-        var best = null, bd = Infinity;
-        var n = grids[g];
-        for (var ix = 1; ix < n; ix++) {
-            for (var iy = 1; iy < n; iy++) {
-                var pt = [minX + (maxX - minX) * ix / n, minY + (maxY - minY) * iy / n];
-                if (!pointInRing(pt, ring)) continue;
-                var d = tpDist(pt, [c.lng, c.lat]);
-                if (d < bd) { bd = d; best = pt; }
-            }
-        }
-        if (best) return best;
-    }
-    return null;
-}
-
 function formatHoleArea(m2) {
     if (!(m2 > 0)) return '0 m²';
     if (m2 >= 1e5) return (m2 / 1e6).toFixed(2) + ' km²';
@@ -1023,11 +982,11 @@ function circleHoleAreas(c) {
         for (var i = 1; i < poly.length; i++) {
             var ring = poly[i];
             if (!ring || ring.length < 3) continue;
-            var ctr = holeRingCentroid(ring);
+            var ctr = tpRingCentroid(ring);
             if (!ctr) continue;
             var area = Math.abs(tpRingArea2(ring)) * tpMetersPerLngDeg(ctr.lat) * TP_M_PER_LAT_DEG;
             if (!(area > 0)) continue;
-            var pt = holeLabelPoint(ring, ctr);
+            var pt = tpInteriorPoint(ring, ctr, [3, 5, 9, 17]);
             if (!pt) continue;
             out.push({ area: area, lng: pt[0], lat: pt[1] });
         }
@@ -1289,19 +1248,11 @@ function checkedCircles() {
     });
 }
 
-function ringArea2(ring) {
-    var s = 0;
-    for (var i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-        s += (ring[j][0] * ring[i][1] - ring[i][0] * ring[j][1]);
-    }
-    return s / 2;
-}
-
 // 经纬度环面积（平方米，本地平面近似）：|deg²| × 每度米数（经度按纬度收缩）
 function ringAreaM2(ring, latRef) {
     var lat = (typeof latRef === 'number' && isFinite(latRef)) ? latRef
         : ((ring.length && typeof ring[0][1] === 'number') ? ring[0][1] : 31);
-    return Math.abs(ringArea2(ring)) * 111320 * Math.cos(lat * Math.PI / 180) * 110540;
+    return Math.abs(tpRingArea2(ring)) * 111320 * Math.cos(lat * Math.PI / 180) * 110540;
 }
 
 // 等时圈总面积 = 各块（外环减洞）之和；c 只需带 {polygons, companyId}
@@ -1390,7 +1341,7 @@ function cleanMP(mp, stats) {
                 else if (stats) stats.ptsDropped++;
             }
             if (pts.length < 3) { if (stats) stats.ringsDropped++; continue; }
-            if (Math.abs(ringArea2(pts)) < 1e-12) { if (stats) stats.ringsDropped++; continue; }
+            if (Math.abs(tpRingArea2(pts)) < 1e-12) { if (stats) stats.ringsDropped++; continue; }
             rings.push(pts);
         }
         if (rings.length) out.push(rings);
@@ -1629,24 +1580,11 @@ function afterCirclesChanged(notify) {
 }
 
 /* ============ 几何：点是否在任一圈 ============ */
-function pointInRing(pt, ring) {
-    var inside = false, x = Number(pt[0]), y = Number(pt[1]);
-    for (var i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-        var xi = Number(ring[i][0]), yi = Number(ring[i][1]);
-        var xj = Number(ring[j][0]), yj = Number(ring[j][1]);
-        if (((yi > y) !== (yj > y)) &&
-            (x < (xj - xi) * (y - yi) / (yj - yi) + xi)) {
-            inside = !inside;
-        }
-    }
-    return inside;
-}
-
 // 点在多边形内：poly[0] 是外环，其余环是洞（实时线网圈与到达圈都可能带洞）
 function pointInPolygon(pt, poly) {
-    if (!poly || !poly.length || !pointInRing(pt, poly[0])) return false;
+    if (!poly || !poly.length || !tpPointInRing(pt, poly[0])) return false;
     for (var h = 1; h < poly.length; h++) {
-        if (pointInRing(pt, poly[h])) return false;
+        if (tpPointInRing(pt, poly[h])) return false;
     }
     return true;
 }

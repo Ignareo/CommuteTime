@@ -254,16 +254,7 @@ function batchCommute() {
 /* ============ 列表渲染：排序 + 筛选 ============ */
 function pointInMP(pt, mp) {
     // mp: MultiPolygon coords; 考虑洞：外环内且不在任一洞内
-    for (var i = 0; i < mp.length; i++) {
-        var poly = mp[i];
-        if (!poly.length) continue;
-        if (!pointInRing(pt, poly[0])) continue;
-        var inHole = false;
-        for (var h = 1; h < poly.length; h++) {
-            if (pointInRing(pt, poly[h])) { inHole = true; break; }
-        }
-        if (!inHole) return true;
-    }
+    for (var i = 0; i < mp.length; i++) if (pointInPolygon(pt, mp[i])) return true;
     return false;
 }
 

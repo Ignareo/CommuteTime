@@ -232,20 +232,26 @@ function hideKeyModal() {
     document.getElementById('keyModal').classList.remove('show');
 }
 
-/* 弹窗键盘交互：Tab 焦点在弹窗内循环；关闭是否允许由 hideKeyModal 统一判定 */
-document.getElementById('keyModal').addEventListener('keydown', function (e) {
-    if (e.key === 'Escape' || e.key === 'Esc') {
-        hideKeyModal();
-        e.preventDefault();
-        return;
+/* 弹窗键盘交互：Tab 焦点在弹窗内循环；Esc 可在弹窗上或文档级处理 */
+function bindModalKeys(modal, selector, onEsc, documentEsc) {
+    function esc(e) {
+        if (e.key !== 'Escape' && e.key !== 'Esc') return false;
+        onEsc(); e.preventDefault(); return true;
     }
-    if (e.key !== 'Tab') return;
-    var focusables = this.querySelectorAll('.modal-box input, .modal-box button, .modal-box a[href]');
-    if (!focusables.length) return;
-    var first = focusables[0], last = focusables[focusables.length - 1];
-    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
-    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
-});
+    modal.addEventListener('keydown', function (e) {
+        if (!documentEsc && esc(e)) return;
+        if (e.key !== 'Tab' || (documentEsc && !modal.classList.contains('show'))) return;
+        var xs = modal.querySelectorAll(selector);
+        if (!xs.length) return;
+        var first = xs[0], last = xs[xs.length - 1];
+        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    });
+    if (documentEsc) document.addEventListener('keydown', function (e) {
+        if (modal.classList.contains('show')) esc(e);
+    });
+}
+bindModalKeys(document.getElementById('keyModal'), '.modal-box input, .modal-box button, .modal-box a[href]', hideKeyModal, false);
 
 document.getElementById('modalSaveBtn').onclick = function () {
     var k = document.getElementById('modalKey').value;
@@ -626,6 +632,40 @@ function amapRequest(label, opts) {
     issue();
 }
 
+function pagedPlaceSearch(label, type, extensions, maxPages, run, isSuccess, ctrl, page, acc, done) {
+    var ps = new AMap.PlaceSearch({ type: type, pageSize: TP_AREA_PAGE, pageIndex: page, extensions: extensions });
+    amapRequest(label, {
+        run: function (cb) { run(ps, cb); },
+        isSuccess: isSuccess,
+        onDone: function (status, result) {
+            if (ctrl && ctrl.aborted) return;
+            if (status === 'success') {
+                var pois = (result.poiList && result.poiList.pois) || [];
+                acc = acc.concat(pois);
+                if (pois.length >= TP_AREA_PAGE && page < maxPages) {
+                    setTimeout(function () { pagedPlaceSearch(label, type, extensions, maxPages, run, isSuccess, ctrl, page + 1, acc, done); }, 200);
+                    return;
+                }
+            }
+            done(acc);
+        }
+    });
+}
+
+function fillSelect(sel, items, toValue, toLabel, empty, skipSameCount) {
+    if (skipSameCount && sel.options.length === items.length) return;
+    var prev = sel.value;
+    sel.innerHTML = '';
+    items.forEach(function (x) {
+        var o = document.createElement('option');
+        o.value = toValue(x); o.textContent = toLabel(x); sel.appendChild(o);
+    });
+    if (!items.length && empty) {
+        var o = document.createElement('option');
+        o.value = ''; o.textContent = empty; sel.appendChild(o);
+    } else if (prev && items.some(function (x) { return String(toValue(x)) === String(prev); })) sel.value = prev;
+}
+
 /* ============ 通勤结果缓存（同起点坐标 + 同候选点跨会话复用，省配额） ============ */
 // loadJson 的 fallback 处理 null/解析失败；再补一次 || {} 以保持旧版对 0/false/'' 的回退口径
 var commuteCache = loadJson('house_tool_commute_cache', {}) || {};
@@ -648,12 +688,17 @@ var IMPORTED_KEY = 'house_tool_imported_pois';
 
 function loadJson(key, fallback) {
     try {
-        var v = JSON.parse(localStorage.getItem(key));
+        var raw = localStorage.getItem(key);
+        if (!raw) return fallback;
+        var v = JSON.parse(LZString.decompressFromUTF16(raw));
         return v == null ? fallback : v;
     } catch (e) { return fallback; }
 }
 function saveJson(key, value) {
-    try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* 配额满时静默忽略 */ }
+    try {
+        localStorage.setItem(key, LZString.compressToUTF16(JSON.stringify(value)));
+        return true;
+    } catch (e) { return false; }
 }
 /* 按插入顺序保留最近 keep 条：超过 max 才裁剪。返回新对象，调用方需接住返回值。
  * 注意与按时间排序的裁剪区分——对象对已有 key 重新赋值不会移动插入位置。 */

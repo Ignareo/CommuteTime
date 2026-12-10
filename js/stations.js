@@ -9,66 +9,15 @@ var STATION_BUS_COLORS = ['#0891b2', '#7c3aed', '#c026d3', '#db2777', '#ea580c',
 var STATION_METRO_COLORS = ['#e4002b', '#00a650', '#f7b500', '#8e44ad', '#0087c8', '#ef7c00', '#a0a0a0', '#00b3b0'];
 var STATION_MAX_CANDIDATES = 24;   // 最多对 24 个候选站做步行路径计算（控制配额与耗时）
 var STATION_MAX_LINES = 50;        // 最多取 50 条线路走向（按步行时间由近到远优先）
-var STATION_LINE_CACHE_KEY = 'house_tool_station_line_cache_v2'; // v2：附带 via_stops 沿途站点
-var STATION_LINE_CACHE_OLD_KEY = 'house_tool_station_line_cache';
+var STATION_LINE_CACHE_KEY = 'house_tool_station_line_cache_v2';
 var STATION_LINE_CACHE_MAX = 120;
 var STATION_LINE_CACHE_TTL = 30 * 24 * 3600 * 1000;
-var stationLineCache = {};
-var stationLineCacheWarned = false;
+var stationLineCache = tpMakeLzCache(STATION_LINE_CACHE_KEY, STATION_LINE_CACHE_MAX, STATION_LINE_CACHE_TTL, '线路走向');
 var STATION_WALK_CACHE_KEY = 'house_tool_station_walk_cache';
 var stationWalkCache = loadJson(STATION_WALK_CACHE_KEY, {});
 
-function loadStationLineCache() {
-    stationLineCache = {};
-    try { localStorage.removeItem(STATION_LINE_CACHE_OLD_KEY); } catch (e) { /* ignore */ }
-    try {
-        var o = JSON.parse(localStorage.getItem(STATION_LINE_CACHE_KEY) || '{}') || {};
-        var now = Date.now(), changed = false;
-        Object.keys(o).forEach(function (k) {
-            var e = o[k];
-            if (!e || !e.g || !e.t || now - e.t > STATION_LINE_CACHE_TTL) { changed = true; return; }
-            stationLineCache[k] = e;
-        });
-        var keys = Object.keys(stationLineCache).sort(function (a, b) { return stationLineCache[a].t - stationLineCache[b].t; });
-        while (keys.length > STATION_LINE_CACHE_MAX) { delete stationLineCache[keys.shift()]; changed = true; }
-        if (changed) persistStationLineCache();
-    } catch (e) { stationLineCache = {}; }
-}
-
-function persistStationLineCache() {
-    try {
-        localStorage.setItem(STATION_LINE_CACHE_KEY, JSON.stringify(stationLineCache));
-    } catch (e) {
-        // 配额超限：丢掉较旧的一半再试一次，仍失败则本次会话只留内存
-        var keys = Object.keys(stationLineCache).sort(function (a, b) { return stationLineCache[a].t - stationLineCache[b].t; });
-        keys.slice(0, Math.ceil(keys.length / 2)).forEach(function (k) { delete stationLineCache[k]; });
-        try {
-            localStorage.setItem(STATION_LINE_CACHE_KEY, JSON.stringify(stationLineCache));
-        } catch (e2) {
-            if (!stationLineCacheWarned) {
-                stationLineCacheWarned = true;
-                toast('线路走向缓存已满，本次不再写入（不影响使用）', 4000);
-            }
-        }
-    }
-}
-
 function stationLineCacheKey(city, line) {
     return line.kind + '|' + String(city || '').replace(/市$/, '').trim() + '|' + line.name;
-}
-
-function readStationLineCache(key) {
-    return readCompressedEntry(stationLineCache, key, STATION_LINE_CACHE_TTL, persistStationLineCache);
-}
-
-function writeStationLineCache(key, val) {
-    if (typeof LZString === 'undefined') return;
-    try {
-        stationLineCache[key] = { t: Date.now(), g: LZString.compressToUTF16(JSON.stringify(val)) };
-        var keys = Object.keys(stationLineCache).sort(function (a, b) { return stationLineCache[a].t - stationLineCache[b].t; });
-        while (keys.length > STATION_LINE_CACHE_MAX) { delete stationLineCache[keys.shift()]; }
-        persistStationLineCache();
-    } catch (e) { /* 压缩/存储失败时只影响缓存，不影响绘制 */ }
 }
 
 function normalizeLinePath(path) {
@@ -374,30 +323,15 @@ function pickLineColor(line, idx) {
 }
 
 function searchNearbyPois(type, center, radius, maxPages, cb) {
-    var acc = [];
-    function page(p) {
-        var ps = new AMap.PlaceSearch({ type: type, pageSize: TP_AREA_PAGE, pageIndex: p, extensions: 'all' });
-        amapRequest('附近车站检索', {
-            run: function (cb2) { ps.searchNearBy('', center, radius, cb2); },
-            isSuccess: function (s, r) { return s === 'complete' && !!(r && r.poiList && r.poiList.pois); },
-            onDone: function (status, result) {
-                if (status !== 'success') { cb(acc); return; }
-                var pois = (result.poiList && result.poiList.pois) || [];
-                acc = acc.concat(pois);
-                if (pois.length >= TP_AREA_PAGE && p < maxPages) {
-                    setTimeout(function () { page(p + 1); }, 200);
-                    return;
-                }
-                cb(acc);
-            }
-        });
-    }
-    page(1);
+    pagedPlaceSearch('附近车站检索', type, 'all', maxPages,
+        function (ps, cb2) { ps.searchNearBy('', center, radius, cb2); },
+        function (s, r) { return s === 'complete' && !!(r && r.poiList && r.poiList.pois); },
+        null, 1, [], cb);
 }
 
 function fetchStationLineGeom(city, line, ctrl, cb) {
     var ck = stationLineCacheKey(city, line);
-    var hit = readStationLineCache(ck);
+    var hit = stationLineCache.get(ck);
     if (hit) { cb(hit); return; }
     if (!AMap.LineSearch) { cb(null); return; }
     var searchCity = city || '全国';
@@ -433,7 +367,7 @@ function fetchStationLineGeom(city, line, ctrl, cb) {
                         stops: stops,
                         path: path
                     };
-                    writeStationLineCache(ck, val);
+                    stationLineCache.set(ck, val);
                     cb(val);
                     return;
                 }
