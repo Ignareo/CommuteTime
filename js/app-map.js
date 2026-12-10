@@ -532,7 +532,6 @@ function initApp() {
 
     // 几何缓存先于恢复/深链接加载，使其重建时可直接命中
     loadGeomCache();
-    loadStationLineCache();
     // 深链接（?point=lng,lat&run=1…）优先于本地保存的方案
     if (!applyDeepLink()) restoreState();
     // 导入过的候选点跨会话恢复（用保存的坐标，不再调用检索接口）
