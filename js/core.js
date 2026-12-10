@@ -232,20 +232,26 @@ function hideKeyModal() {
     document.getElementById('keyModal').classList.remove('show');
 }
 
-/* 弹窗键盘交互：Tab 焦点在弹窗内循环；关闭是否允许由 hideKeyModal 统一判定 */
-document.getElementById('keyModal').addEventListener('keydown', function (e) {
-    if (e.key === 'Escape' || e.key === 'Esc') {
-        hideKeyModal();
-        e.preventDefault();
-        return;
+/* 弹窗键盘交互：Tab 焦点在弹窗内循环；Esc 可在弹窗上或文档级处理 */
+function bindModalKeys(modal, selector, onEsc, documentEsc) {
+    function esc(e) {
+        if (e.key !== 'Escape' && e.key !== 'Esc') return false;
+        onEsc(); e.preventDefault(); return true;
     }
-    if (e.key !== 'Tab') return;
-    var focusables = this.querySelectorAll('.modal-box input, .modal-box button, .modal-box a[href]');
-    if (!focusables.length) return;
-    var first = focusables[0], last = focusables[focusables.length - 1];
-    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
-    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
-});
+    modal.addEventListener('keydown', function (e) {
+        if (!documentEsc && esc(e)) return;
+        if (e.key !== 'Tab' || (documentEsc && !modal.classList.contains('show'))) return;
+        var xs = modal.querySelectorAll(selector);
+        if (!xs.length) return;
+        var first = xs[0], last = xs[xs.length - 1];
+        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    });
+    if (documentEsc) document.addEventListener('keydown', function (e) {
+        if (modal.classList.contains('show')) esc(e);
+    });
+}
+bindModalKeys(document.getElementById('keyModal'), '.modal-box input, .modal-box button, .modal-box a[href]', hideKeyModal, false);
 
 document.getElementById('modalSaveBtn').onclick = function () {
     var k = document.getElementById('modalKey').value;
@@ -624,6 +630,40 @@ function amapRequest(label, opts) {
     API_LIVE_RETRY = reqHandle;
     refreshProgRetry();
     issue();
+}
+
+function pagedPlaceSearch(label, type, extensions, maxPages, run, isSuccess, ctrl, page, acc, done) {
+    var ps = new AMap.PlaceSearch({ type: type, pageSize: TP_AREA_PAGE, pageIndex: page, extensions: extensions });
+    amapRequest(label, {
+        run: function (cb) { run(ps, cb); },
+        isSuccess: isSuccess,
+        onDone: function (status, result) {
+            if (ctrl && ctrl.aborted) return;
+            if (status === 'success') {
+                var pois = (result.poiList && result.poiList.pois) || [];
+                acc = acc.concat(pois);
+                if (pois.length >= TP_AREA_PAGE && page < maxPages) {
+                    setTimeout(function () { pagedPlaceSearch(label, type, extensions, maxPages, run, isSuccess, ctrl, page + 1, acc, done); }, 200);
+                    return;
+                }
+            }
+            done(acc);
+        }
+    });
+}
+
+function fillSelect(sel, items, toValue, toLabel, empty, skipSameCount) {
+    if (skipSameCount && sel.options.length === items.length) return;
+    var prev = sel.value;
+    sel.innerHTML = '';
+    items.forEach(function (x) {
+        var o = document.createElement('option');
+        o.value = toValue(x); o.textContent = toLabel(x); sel.appendChild(o);
+    });
+    if (!items.length && empty) {
+        var o = document.createElement('option');
+        o.value = ''; o.textContent = empty; sel.appendChild(o);
+    } else if (prev && items.some(function (x) { return toValue(x) === prev; })) sel.value = prev;
 }
 
 /* ============ 通勤结果缓存（同起点坐标 + 同候选点跨会话复用，省配额） ============ */

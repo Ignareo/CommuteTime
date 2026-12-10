@@ -479,20 +479,8 @@ function hidePkgModal() {
 }
 
 /* 弹窗级 Tab 循环 + 文档级 Esc：焦点移出弹窗后仍能关闭并回到触发按钮 */
-document.getElementById('pkgModal').addEventListener('keydown', function (e) {
-    if (e.key !== 'Tab' || !this.classList.contains('show')) return;
-    var focusables = this.querySelectorAll('.modal-box textarea, .modal-box input, .modal-box button, .modal-box a[href]');
-    if (!focusables.length) return;
-    var first = focusables[0], last = focusables[focusables.length - 1];
-    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
-    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
-});
-document.addEventListener('keydown', function (e) {
-    var modal = document.getElementById('pkgModal');
-    if ((e.key === 'Escape' || e.key === 'Esc') && modal.classList.contains('show')) {
-        hidePkgModal(); e.preventDefault();
-    }
-});
+bindModalKeys(document.getElementById('pkgModal'),
+    '.modal-box textarea, .modal-box input, .modal-box button, .modal-box a[href]', hidePkgModal, true);
 
 function onImportPackage() {
     if (packageBusy()) { toast('有任务正在进行，请稍候'); return; }

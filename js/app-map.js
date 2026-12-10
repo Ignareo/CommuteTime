@@ -654,22 +654,7 @@ function renderChips() {
 }
 
 function fillCompanySelect(sel, list) {
-    var prev = sel.value;
-    sel.innerHTML = '';
-    list.forEach(function (c) {
-        var opt = document.createElement('option');
-        opt.value = c.id;
-        opt.textContent = c.name;
-        sel.appendChild(opt);
-    });
-    if (!list.length) {
-        var opt = document.createElement('option');
-        opt.value = '';
-        opt.textContent = '先添加起点';
-        sel.appendChild(opt);
-    } else if (prev && companies[prev]) {
-        sel.value = prev;
-    }
+    fillSelect(sel, list, function (c) { return c.id; }, function (c) { return c.name; }, '先添加起点', false);
 }
 function renderCompanySelects() {
     var list = companyList();

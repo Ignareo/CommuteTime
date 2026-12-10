@@ -323,25 +323,10 @@ function pickLineColor(line, idx) {
 }
 
 function searchNearbyPois(type, center, radius, maxPages, cb) {
-    var acc = [];
-    function page(p) {
-        var ps = new AMap.PlaceSearch({ type: type, pageSize: TP_AREA_PAGE, pageIndex: p, extensions: 'all' });
-        amapRequest('附近车站检索', {
-            run: function (cb2) { ps.searchNearBy('', center, radius, cb2); },
-            isSuccess: function (s, r) { return s === 'complete' && !!(r && r.poiList && r.poiList.pois); },
-            onDone: function (status, result) {
-                if (status !== 'success') { cb(acc); return; }
-                var pois = (result.poiList && result.poiList.pois) || [];
-                acc = acc.concat(pois);
-                if (pois.length >= TP_AREA_PAGE && p < maxPages) {
-                    setTimeout(function () { page(p + 1); }, 200);
-                    return;
-                }
-                cb(acc);
-            }
-        });
-    }
-    page(1);
+    pagedPlaceSearch('附近车站检索', type, 'all', maxPages,
+        function (ps, cb2) { ps.searchNearBy('', center, radius, cb2); },
+        function (s, r) { return s === 'complete' && !!(r && r.poiList && r.poiList.pois); },
+        null, 1, [], cb);
 }
 
 function fetchStationLineGeom(city, line, ctrl, cb) {

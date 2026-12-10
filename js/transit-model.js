@@ -1340,15 +1340,7 @@ function departTimeInputs() { return departEls(['departTime', 'commuteDepartTime
 function renderDepartSelects() {
     var custom = tpIsCustomPick(tpDepartPick);
     departSelects().forEach(function (sel) {
-        if (sel.options.length !== TP_DEPART_OPTIONS.length) {
-            sel.innerHTML = '';
-            TP_DEPART_OPTIONS.forEach(function (o) {
-                var op = document.createElement('option');
-                op.value = o[0];
-                op.textContent = o[1];
-                sel.appendChild(op);
-            });
-        }
+        fillSelect(sel, TP_DEPART_OPTIONS, function (o) { return o[0]; }, function (o) { return o[1]; }, '', true);
         sel.value = tpDepartPick;
     });
     // 只有自定义模式才露出时刻输入框（原生 time 控件本身就是 1 分钟粒度）
