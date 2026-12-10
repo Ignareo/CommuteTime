@@ -648,12 +648,17 @@ var IMPORTED_KEY = 'house_tool_imported_pois';
 
 function loadJson(key, fallback) {
     try {
-        var v = JSON.parse(localStorage.getItem(key));
+        var raw = localStorage.getItem(key);
+        if (!raw) return fallback;
+        var v = JSON.parse(LZString.decompressFromUTF16(raw));
         return v == null ? fallback : v;
     } catch (e) { return fallback; }
 }
 function saveJson(key, value) {
-    try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* 配额满时静默忽略 */ }
+    try {
+        localStorage.setItem(key, LZString.compressToUTF16(JSON.stringify(value)));
+        return true;
+    } catch (e) { return false; }
 }
 /* 按插入顺序保留最近 keep 条：超过 max 才裁剪。返回新对象，调用方需接住返回值。
  * 注意与按时间排序的裁剪区分——对象对已有 key 重新赋值不会移动插入位置。 */

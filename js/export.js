@@ -128,14 +128,10 @@ function buildState() {
 
 var stateSaveWarned = false;
 function saveState() {
-    try {
-        localStorage.setItem('house_tool_state', JSON.stringify(buildState()));
-    } catch (e) {
-        // 存档失败不能静默：本地缓存已满时用户以为自动保存了，刷新后方案全丢
-        if (!stateSaveWarned) {
-            stateSaveWarned = true;
-            toast('本地存档写入失败（浏览器存储可能已满），请点「导出方案包」留档', 6000);
-        }
+    // 存档失败不能静默：本地缓存已满时用户以为自动保存了，刷新后方案全丢
+    if (!saveJson('house_tool_state', buildState()) && !stateSaveWarned) {
+        stateSaveWarned = true;
+        toast('本地存档写入失败（浏览器存储可能已满），请点「导出方案包」留档', 6000);
     }
 }
 
@@ -143,10 +139,8 @@ function saveState() {
  * 不动圈数据，避免恢复过程中（未命中缓存的圈还在 400ms 排队）整体 saveState 把圈丢掉。 */
 function persistCompanyCity(item) {
     try {
-        var raw = localStorage.getItem('house_tool_state');
-        if (!raw) return;
-        var state = JSON.parse(raw);
-        if (!Array.isArray(state.companies)) return;
+        var state = loadJson('house_tool_state', null);
+        if (!state || !Array.isArray(state.companies)) return;
         var key = coordKey(item.lnglat);
         var changed = false;
         state.companies.forEach(function (c) {
@@ -154,7 +148,7 @@ function persistCompanyCity(item) {
             var ck = Number(c.lng).toFixed(5) + ',' + Number(c.lat).toFixed(5);
             if (ck === key) { c.city = item.city; changed = true; }
         });
-        if (changed) localStorage.setItem('house_tool_state', JSON.stringify(state));
+        if (changed) saveJson('house_tool_state', state);
     } catch (e) { /* ignore */ }
 }
 
@@ -330,7 +324,8 @@ function restoreState() {
         renderCompanySelects(); renderChips(); return;
     }
     try {
-        var state = JSON.parse(raw);
+        var state = loadJson('house_tool_state', null);
+        if (!state || !Array.isArray(state.companies)) throw new Error('bad state');
         var circlesN = (state.circles || []).length;
         var res = applyState(state, false);
         // 排查「每次刷新都要重算」：命中/缺失各几个、压缩库是否加载、缓存里有多少条目
