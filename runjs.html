@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>JS 执行器 · 通勤工具</title>
+<style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; background: #f3f4f6; color: #111827; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+    #app { max-width: 980px; margin: 0 auto; padding: 16px; }
+    h1 { font-size: 18px; margin: 0 0 10px; }
+    .warn {
+        background: #fff7ed; border: 1px solid #fed7aa; color: #9a3412;
+        padding: 10px 12px; border-radius: 8px; line-height: 1.6; font-size: 13px;
+    }
+    .ack { display: flex; align-items: center; gap: 8px; margin: 12px 0; font-size: 14px; }
+    textarea {
+        width: 100%; height: 320px; padding: 10px; resize: vertical;
+        border: 1px solid #d1d5db; border-radius: 8px; background: #fff;
+        font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    .bar { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
+    button {
+        padding: 7px 14px; border: 0; border-radius: 6px; cursor: pointer;
+        background: #2563eb; color: #fff; font-size: 14px;
+    }
+    button.secondary { background: #e5e7eb; color: #374151; }
+    button:disabled { background: #9ca3af; cursor: not-allowed; }
+    #out {
+        min-height: 220px; max-height: 420px; overflow: auto; margin: 0; padding: 12px;
+        border-radius: 8px; background: #111827; color: #e5e7eb;
+        font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        white-space: pre-wrap; word-break: break-word;
+    }
+    @media (max-width: 768px) { #app { padding: 10px; } textarea { height: 260px; } }
+</style>
+</head>
+<body>
+<div id="app">
+    <h1>JS 执行器</h1>
+    <div class="warn">
+        此页面会在当前网站同源环境下执行你粘贴的任意 JavaScript，可读取/修改同源 localStorage、页面数据，也可能删除数据。
+        只粘贴你信任或已看懂的代码。输出会显示在下方，等价于浏览器控制台的一部分。
+    </div>
+    <label class="ack"><input id="ack" type="checkbox"> 我已了解风险，确认执行的是可信代码</label>
+    <textarea id="code" spellcheck="false" placeholder="在此粘贴 JavaScript，例如控制台里给出的恢复存档片段"></textarea>
+    <div class="bar">
+        <button id="runBtn" disabled>执行</button>
+        <button id="presetBtn" class="secondary">填入「恢复旧存档」示例</button>
+        <button id="clearBtn" class="secondary">清空输出</button>
+    </div>
+    <pre id="out">等待执行…</pre>
+</div>
+<script src="assets/lz-string.min.js"></script>
+<script>
+(function () {
+    var codeEl = document.getElementById('code');
+    var outEl = document.getElementById('out');
+    var runBtn = document.getElementById('runBtn');
+    var ackEl = document.getElementById('ack');
+
+    var preset = [
+        "(function () {",
+        "  var BAK = 'house_tool_state_corrupt';",
+        "  var KEY = 'house_tool_state';",
+        "  var raw = localStorage.getItem(BAK);",
+        "  if (!raw) { console.error('没有找到备份'); return; }",
+        "  var state, source = '裸 JSON';",
+        "  try { state = JSON.parse(raw); } catch (e) {",
+        "    try { state = JSON.parse(LZString.decompressFromUTF16(raw)); source = '压缩数据'; }",
+        "    catch (e2) { console.error('备份无法解析', e2); return; }",
+        "  }",
+        "  if (!state || state.v !== 4 || !Array.isArray(state.companies)) {",
+        "    console.error('备份不是可用的 v4 存档', state); return;",
+        "  }",
+        "  console.log('备份来源：' + source + '；起点 ' + state.companies.length + ' 个');",
+        "  if (!confirm('确认用该备份覆盖当前本地存档？备份会保留。')) return;",
+        "  localStorage.setItem(KEY, LZString.compressToUTF16(JSON.stringify(state)));",
+        "  console.log('已恢复 house_tool_state，请刷新页面');",
+        "})();"
+    ].join('\n');
+
+    function fmt(v) {
+        if (v === undefined) return 'undefined';
+        if (typeof v === 'string') return v;
+        if (v instanceof Error) return v.stack || String(v);
+        try {
+            var s = JSON.stringify(v, null, 2);
+            return s === undefined ? String(v) : s;
+        } catch (e) { return String(v); }
+    }
+    function append(line) {
+        outEl.textContent += line + '\n';
+        outEl.scrollTop = outEl.scrollHeight;
+    }
+    function now() {
+        return (window.performance && performance.now) ? performance.now() : Date.now();
+    }
+
+    ackEl.onchange = function () { runBtn.disabled = !ackEl.checked; };
+    document.getElementById('clearBtn').onclick = function () { outEl.textContent = ''; };
+    document.getElementById('presetBtn').onclick = function () {
+        codeEl.value = preset;
+        codeEl.focus();
+        append('已填入恢复示例，请检查后勾选风险确认再执行');
+    };
+    runBtn.onclick = function () {
+        var code = codeEl.value;
+        if (!code.trim()) { append('代码为空'); return; }
+        append('> 执行开始 ' + new Date().toLocaleString());
+        var names = ['log', 'info', 'warn', 'error', 'debug'];
+        var original = {};
+        names.forEach(function (n) {
+            original[n] = console[n];
+            console[n] = function () {
+                append('[' + n + '] ' + Array.prototype.map.call(arguments, fmt).join(' '));
+                original[n].apply(console, arguments);
+            };
+        });
+        var t0 = now();
+        try {
+            var result = window.eval(code);
+            append('=> ' + fmt(result));
+        } catch (e) {
+            append('!! ' + fmt(e));
+        } finally {
+            names.forEach(function (n) { console[n] = original[n]; });
+            append('> 执行结束，用时 ' + Math.round(now() - t0) + ' ms');
+        }
+    };
+})();
+</script>
+</body>
+</html>
