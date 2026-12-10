@@ -195,17 +195,11 @@ function fetchGeomExtras(sig) {
     } catch (err) { return null; }
 }
 
-function fmtTime(ts) {
-    var d = new Date(ts);
-    function p(n) { return (n < 10 ? '0' : '') + n; }
-    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
-}
-
-function fmtCreatedTime(ts) {
+function fmtTime(ts, withSec) {
     var d = new Date(ts);
     function p(n) { return (n < 10 ? '0' : '') + n; }
     return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' +
-        p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+        p(d.getHours()) + ':' + p(d.getMinutes()) + (withSec ? ':' + p(d.getSeconds()) : '');
 }
 
 function renderGeomCacheInfo() {
@@ -360,6 +354,13 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
     opts = opts || {};
     // 重建旧圈时需要知道新圈是成功还是失败；普通建圈不传 onDone，无影响
     function notify(ok, c) { if (typeof opts.onDone === 'function') opts.onDone(ok, c || null); }
+    function keepPending(c) {
+        c.pendingCompute = true;
+        refreshCircleLabel(c);
+        if (!skipSave) saveState();
+        toast('已取消，等时圈已保留为「待计算」');
+        notify(false, c);
+    }
     var comp = companies[companyId];
     if (!comp) { toast('起点不存在，请重新选择'); renderCompanySelects(); notify(false); return; }
     var isTransit = (mode !== 'walk' && mode !== 'ride');
@@ -463,15 +464,7 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
             if (circle._cancelled) return;   // 起点已删除：丢弃回调，绝不画孤儿多边形
             endCircleWork(circle);
             progressHide();
-            if (cancelled) {
-                // 与实时圈一致：保留为「待计算」，用户可勾选后刷新，不必重设起点/方式/时长
-                circle.pendingCompute = true;
-                refreshCircleLabel(circle);
-                if (!skipSave) saveState();
-                toast('已取消，等时圈已保留为「待计算」');
-                notify(false, circle);
-                return;
-            }
+            if (cancelled) { keepPending(circle); return; }
             if (!ring || ring.length < 6) {
                 removeCircle(circle.id);
                 if (!skipSave) saveState();
@@ -585,16 +578,7 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
             tFinished = true;
             endCircleWork(circle);
             progressHide();
-            if (cancelled) {
-                /* 取消不删条目：把圈留在图上标「待计算」，用户可稍后勾选刷新，
-                 * 避免整段计算白费后还要重新设起点、时长和数据源。 */
-                circle.pendingCompute = true;
-                refreshCircleLabel(circle);
-                if (!skipSave) saveState();
-                toast('已取消，等时圈已保留为「待计算」');
-                notify(false, circle);
-                return;
-            }
+            if (cancelled) { keepPending(circle); return; }
             if (!polys || !polys.length) {
                 removeCircle(circle.id);
                 if (!skipSave) saveState();
@@ -1129,7 +1113,7 @@ function renderCircleList() {
         var label = document.createElement('span');
         label.className = 'label';
         label.textContent = c.label;
-        if (isFinite(c.createdAt) && c.createdAt > 0) label.title = '创建时间：' + fmtCreatedTime(c.createdAt);
+        if (isFinite(c.createdAt) && c.createdAt > 0) label.title = '创建时间：' + fmtTime(c.createdAt, true);
         var dot = document.createElement('span');
         dot.className = 'dot';
         dot.style.background = c.color;

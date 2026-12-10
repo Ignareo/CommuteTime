@@ -273,6 +273,12 @@ function updatePanelSummary() {
     el.textContent = '起点 ' + companyList().length + ' 个 · 等时圈 ' + circles.length + ' 个 · 候选 ' + Object.keys(communities).length + ' 个';
 }
 
+function setBtnState(id, disabled, title) {
+    var b = document.getElementById(id);
+    b.disabled = disabled;
+    if (title !== undefined) b.title = title;
+}
+
 function updateActionStates() {
     var count = Object.keys(communities).length;
     // 检索/批量/导入/车站与圈构建互斥：其中 #progBar 是单例，圈构建期间不能再发起新圈。
@@ -281,52 +287,26 @@ function updateActionStates() {
     var taskBusy = searchRunning || batchRunning || stationRunning || importing;
     var anyBusy = taskBusy || circlePending > 0;
     var busyHint = '有任务正在进行，请稍候';
-    var addBtn = document.getElementById('addCircleBtn');
-    addBtn.disabled = anyBusy;
-    addBtn.title = anyBusy ? busyHint : '';
-    var retimeBtn = document.getElementById('retimeBtn');
-    retimeBtn.disabled = !circles.length || anyBusy;
-    retimeBtn.title = !circles.length ? '请先添加等时圈' : (anyBusy ? busyHint : '');
-    var refreshBtn = document.getElementById('refreshCirclesBtn');
-    refreshBtn.disabled = !circles.length || anyBusy;
-    refreshBtn.title = !circles.length ? '请先添加等时圈'
-        : (anyBusy ? busyHint : '清除选中圈的几何缓存并按当前算法/线网重新计算，会消耗高德配额');
-    var recolorBtn = document.getElementById('recolorCirclesBtn');
-    recolorBtn.disabled = !circles.length || anyBusy;
-    recolorBtn.title = !circles.length ? '请先添加等时圈'
-        : (anyBusy ? busyHint : '随机更换选中圈的颜色，仅改显示不重算几何');
-    var batchBtn = document.getElementById('batchBtn');
-    batchBtn.disabled = !count || anyBusy;
-    batchBtn.title = !count ? '请先检索候选地点' : (anyBusy ? busyHint : '');
+    setBtnState('addCircleBtn', anyBusy, anyBusy ? busyHint : '');
+    setBtnState('retimeBtn', !circles.length || anyBusy, !circles.length ? '请先添加等时圈' : (anyBusy ? busyHint : ''));
+    setBtnState('refreshCirclesBtn', !circles.length || anyBusy, !circles.length ? '请先添加等时圈'
+        : (anyBusy ? busyHint : '清除选中圈的几何缓存并按当前算法/线网重新计算，会消耗高德配额'));
+    setBtnState('recolorCirclesBtn', !circles.length || anyBusy, !circles.length ? '请先添加等时圈'
+        : (anyBusy ? busyHint : '随机更换选中圈的颜色，仅改显示不重算几何'));
+    setBtnState('batchBtn', !count || anyBusy, !count ? '请先检索候选地点' : (anyBusy ? busyHint : ''));
     // 导入与其它任务共用进度条：运行期间禁用，别的任务运行期间也不让点
-    var importBtn = document.getElementById('importBtn');
-    importBtn.disabled = anyBusy;
-    importBtn.title = anyBusy ? busyHint : '按名单逐个关键词定位，不受等时圈限制';
-    var importRetryBtn = document.getElementById('importRetryBtn');
-    importRetryBtn.disabled = anyBusy;
-    var clearPoiBtn = document.getElementById('clearPoiBtn');
-    clearPoiBtn.disabled = !count || anyBusy;
-    clearPoiBtn.title = !count ? '暂无候选地点' : (anyBusy ? busyHint : '清空全部候选地点');
-    var searchBtn = document.getElementById('searchPoiBtn');
+    setBtnState('importBtn', anyBusy, anyBusy ? busyHint : '按名单逐个关键词定位，不受等时圈限制');
+    setBtnState('importRetryBtn', anyBusy);
+    setBtnState('clearPoiBtn', !count || anyBusy, !count ? '暂无候选地点' : (anyBusy ? busyHint : '清空全部候选地点'));
     var hasLoaded = circles.some(function (c) { return c.visible !== false && c.polygons && c.polygons.length; });
-    searchBtn.disabled = !hasLoaded || anyBusy;
-    searchBtn.title = !hasLoaded ? '请先添加至少一个等时圈' : (anyBusy ? busyHint : '在已勾选的等时圈范围内检索住宅类地点');
-    var clearBtn = document.getElementById('clearCompaniesBtn');
+    setBtnState('searchPoiBtn', !hasLoaded || anyBusy, !hasLoaded ? '请先添加至少一个等时圈' : (anyBusy ? busyHint : '在已勾选的等时圈范围内检索住宅类地点'));
     var hasCompanies = companyList().length > 0;
-    clearBtn.disabled = !hasCompanies || anyBusy;
-    clearBtn.title = !hasCompanies ? '暂无起点' : (anyBusy ? busyHint : '删除全部起点及其等时圈');
+    setBtnState('clearCompaniesBtn', !hasCompanies || anyBusy, !hasCompanies ? '暂无起点' : (anyBusy ? busyHint : '删除全部起点及其等时圈'));
     // 附近车站：与其它任务共享进度条，运行期间互斥
-    var stBtn = document.getElementById('stationSearchBtn');
-    var stSel = document.getElementById('stationCompany');
-    stBtn.disabled = !hasCompanies || anyBusy;
-    stBtn.title = !hasCompanies ? '请先添加起点' : (anyBusy ? busyHint : '按真实步行路径找出起点可达的公交站与地铁站，并画出途经线路');
-    stSel.disabled = !hasCompanies || anyBusy;
-    var stFit = document.getElementById('stationFitBtn');
-    stFit.disabled = !stationResult || anyBusy;
-    stFit.title = !stationResult ? '请先查询附近车站' : (anyBusy ? busyHint : '把视野缩放至全部线路范围');
-    var stClear = document.getElementById('clearStationsBtn');
-    stClear.disabled = !stationResult || anyBusy;
-    stClear.title = !stationResult ? '暂无车站线路' : (anyBusy ? busyHint : '移除地图上的车站与线路');
+    setBtnState('stationSearchBtn', !hasCompanies || anyBusy, !hasCompanies ? '请先添加起点' : (anyBusy ? busyHint : '按真实步行路径找出起点可达的公交站与地铁站，并画出途经线路'));
+    setBtnState('stationCompany', !hasCompanies || anyBusy);
+    setBtnState('stationFitBtn', !stationResult || anyBusy, !stationResult ? '请先查询附近车站' : (anyBusy ? busyHint : '把视野缩放至全部线路范围'));
+    setBtnState('clearStationsBtn', !stationResult || anyBusy, !stationResult ? '暂无车站线路' : (anyBusy ? busyHint : '移除地图上的车站与线路'));
     updatePanelSummary();
 }
 updateActionStates();
