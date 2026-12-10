@@ -663,7 +663,7 @@ function fillSelect(sel, items, toValue, toLabel, empty, skipSameCount) {
     if (!items.length && empty) {
         var o = document.createElement('option');
         o.value = ''; o.textContent = empty; sel.appendChild(o);
-    } else if (prev && items.some(function (x) { return toValue(x) === prev; })) sel.value = prev;
+    } else if (prev && items.some(function (x) { return String(toValue(x)) === String(prev); })) sel.value = prev;
 }
 
 /* ============ 通勤结果缓存（同起点坐标 + 同候选点跨会话复用，省配额） ============ */
