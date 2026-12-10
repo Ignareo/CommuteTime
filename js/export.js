@@ -268,7 +268,7 @@ function applyState(state, merge) {
         if (c.createdAt) opts.createdAt = c.createdAt;
         if (c.stationWalkMax) opts.stationWalkMax = c.stationWalkMax;
         if (c.precise !== undefined) opts.precise = !!c.precise;   // v2 及更早无此字段 → 沿用勾选框
-        if (typeof LZString !== 'undefined' && geomCache[sig] && geomCache[sig].g) {
+        if (typeof LZString !== 'undefined' && geomEntryReady(geomCache[sig])) {
             // 缓存命中：本圈不发 API、纯本地解压装配，无需按 400ms 排队。
             // 全部静默装入后统一 fitView + refreshRegions 一次，省掉 N 次交集裁剪与 N 次镜头动画。
             opts.deferFit = true;
@@ -401,9 +401,10 @@ function collectGeomForExport(state) {
         var storedKey = sigIsStale(c.geomSig) ? '' : (c.geomSig || '');
         if (!storedKey) return;
         var e = geomCache[storedKey];
-        if (!e || !e.g) return;
-        out[storedKey] = { t: e.t, g: e.g };
-        // 到站表一并带走：导入端也能零请求派生/调整子圈
+        if (!geomEntryReady(e)) return;
+        // g（多边形）与 x（实时圈的输入表）各带各的：v2 条目只有 x，旧条目两者都有
+        out[storedKey] = { t: e.t };
+        if (e.g) out[storedKey].g = e.g;
         if (e.x) out[storedKey].x = e.x;
     });
     return out;
@@ -471,10 +472,11 @@ function mergeGeomCache(geomMap) {
     var added = 0, now = Date.now();
     Object.keys(geomMap).forEach(function (k) {
         var e = geomMap[k];
-        if (!e || !e.g || !e.t) return;
+        if (!e || !e.t || !geomEntryReady(e)) return;
         if (geomCache[k]) return;                 // 本地已有则保留本地版本
-        geomCache[k] = { t: now, g: e.g };        // 存入时间以本次导入为准
-        if (e.x) geomCache[k].x = e.x;            // 到站表随几何一起导入，子圈无需重算
+        geomCache[k] = { t: now };                // 存入时间以本次导入为准
+        if (e.g) geomCache[k].g = e.g;
+        if (e.x) geomCache[k].x = e.x;            // 实时圈输入表（v2）与子圈表随几何一起导入，无需重算
         added++;
     });
     if (!added) return 0;

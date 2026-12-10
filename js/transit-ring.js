@@ -2862,10 +2862,11 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             });
         });
         if (!stList.length) { terminate(false, '目标时长内没有可达的公交/地铁站点'); return; }
-        /* 子圈复用这份到站表：只留坐标与到站秒（已含导航锚点/偏差修正），
-         * 跟几何一起写进缓存。之后改子圈间隔只重算几何，不再请求高德。 */
+        /* 到站表就是几何的全部输入：存下来后既能派生子圈，也能重算主几何（v2 缓存）。
+         * 坐标保留原精度（高德给的就是 6 位左右，取整没有收益），到站秒记到 0.1 秒，
+         * 对应步行半径误差 <0.1m，比 30m 的简化容差小三个量级。 */
         var arrivals = stList.map(function (s) {
-            return [Math.round(s.lng * 1e5) / 1e5, Math.round(s.lat * 1e5) / 1e5, Math.round(s.arrival)];
+            return [s.lng, s.lat, Math.round(s.arrival * 10) / 10];
         });
         var originR = targetSec * walkMs / TP_DETOUR;
         // 覆盖只从「能下车的地方」辐射：起点步行盘 + 各可达站的剩余步行盘，不填线路走廊
@@ -2942,8 +2943,9 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         finished = true;
         onDone(polys, false, null, {
             lines: routeCount, stations: stList.length, calls: calls, nav: navCalls,
-            // 子圈派生数据：到站表与本次步行配速，随几何一起进缓存（不额外请求）
-            arrivals: arrivals, walkMs: walkMs
+            // 几何输入：到站表 + 起点/目标秒/配速/下车步行上限，随几何一起进缓存（不额外请求）
+            arrivals: arrivals, walkMs: walkMs,
+            origin: origin, targetSec: targetSec, stationRadius: stationRadius
         });
     }
 

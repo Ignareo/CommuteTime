@@ -1,5 +1,7 @@
 /* ============ 等时圈几何缓存（lz-string 压缩存 localStorage） ============
  * 结构 geomCache = { sig: { t: 存入毫秒时间戳, g: compressToUTF16(JSON) } }。
+ * 实时线网圈改存输入（x，v2）而不是多边形：几何是「起点 + 配速 + 下车步行上限 +
+ * 各站坐标与到站秒」的确定性输出，存输入约省 10 倍，加载时重算（约 50ms、零请求）。
  * sig = 方式|时长|起点经纬度|速度|精确标志，任一变化即 miss 重查，不会读到过期几何。
  * 上限 80 条 LRU，不按时间过期：方案包里的几何是长期备份，超过 30 天也必须能直接恢复。
  * 无库（typeof LZString === 'undefined'）时读写均为 no-op。
@@ -113,7 +115,7 @@ function loadGeomCache() {
         var changed = false;
         Object.keys(o).forEach(function (k) {
             var e = o[k];
-            if (!e || !e.g || !e.t) { changed = true; return; }
+            if (!e || !e.t || !geomEntryReady(e)) { changed = true; return; }
             // 写死时段桶的旧几何不可信（见 sigIsStale），启动时顺手清掉
             if (sigIsStale(k)) { changed = true; return; }
             geomCache[k] = e;
@@ -148,19 +150,37 @@ function persistGeomCache() {
     return false;
 }
 
+/* 实时圈存档是否够一份完整的输入：缺一项就只能退回存多边形 */
+function geomExtrasNative(extras) {
+    return !!(extras && extras.arrivals && extras.arrivals.length &&
+        extras.origin && isFinite(extras.origin[0]) && isFinite(extras.origin[1]) &&
+        isFinite(extras.targetSec) && extras.targetSec > 0 &&
+        isFinite(extras.walkMs) && extras.walkMs > 0 &&
+        isFinite(extras.stationRadius) && extras.stationRadius > 0);
+}
+
+/* 到站表 + 起点/配速/步行上限 → 多边形。与 finish() 同口径：tpArrivalDisks 负责截断超时站、
+ * 把剩余时间折成步行盘，再走同一套栅格化。到站秒存到 0.1 秒，半径误差 <0.1m。 */
+function tpGeomFromArrivals(x) {
+    return tpIsochronePolygons(x.o, x.s * x.w / TP_DETOUR,
+        tpArrivalDisks(x.a, x.s, x.w, x.r));
+}
+
 function storeGeom(sig, polygons, extras) {
     if (typeof LZString === 'undefined' || !sig || !polygons || !polygons.length) return;
     try {
-        var e = { t: Date.now(), g: LZString.compressToUTF16(JSON.stringify(polygons)) };
-        /* 实时圈的到站表跟几何同条目存：子圈只靠它派生，改间隔不再请求高德。
-         * 压缩失败时仍保留主几何（子圈数据丢了只影响子圈，不能连圈一起丢）。 */
-        if (extras && extras.arrivals && extras.arrivals.length) {
+        var e = { t: Date.now() };
+        /* 实时圈只存输入：多边形是这些输入的确定性输出，重算比存结果小一个量级。
+         * 输入压缩失败时退回存多边形，不能连圈一起丢。 */
+        if (geomExtrasNative(extras)) {
             try {
                 e.x = LZString.compressToUTF16(JSON.stringify({
-                    v: 1, w: extras.walkMs, a: extras.arrivals
+                    v: 2, o: extras.origin, s: extras.targetSec, w: extras.walkMs,
+                    r: extras.stationRadius, a: extras.arrivals
                 }));
-            } catch (err) { /* ignore */ }
+            } catch (err) { e.x = null; }
         }
+        if (!e.x) e.g = LZString.compressToUTF16(JSON.stringify(polygons));
         geomCache[sig] = e;
         var keys = Object.keys(geomCache).sort(function (a, b) { return geomCache[a].t - geomCache[b].t; });
         while (keys.length > GEOM_CACHE_MAX) { delete geomCache[keys.shift()]; }
@@ -174,14 +194,31 @@ function storeGeom(sig, polygons, extras) {
     persistGeomCache();
 }
 
+/* 条目里有没有可用几何：g = 直接存的多边形（旧格式与非实时圈），x = 输入（v2 或子圈表） */
+function geomEntryReady(e) { return !!(e && (e.g || e.x)); }
+
 function fetchGeom(sig) {
     if (typeof LZString === 'undefined' || !sig) return null;
+    var e = geomCache[sig];
+    // v2 条目只有输入：按存下来的起点/配速/步行上限重算，零请求
+    if (e && !e.g && e.x) {
+        var x = fetchGeomExtras(sig);
+        var polys = null;
+        if (x && x.v === 2) {
+            try { polys = tpGeomFromArrivals(x); } catch (err) { polys = null; }
+        }
+        if (polys && polys.length) return polys;
+        delete geomCache[sig];
+        persistGeomCache();
+        return null;
+    }
     // 几何不设时间过期；readCompressedEntry 仍负责清理解压失败/坏数据。
     return readCompressedEntry(geomCache, sig, Infinity, persistGeomCache,
         function (polys) { return !!(polys && polys.length); });
 }
 
-/* 实时圈几何条目里的子圈派生数据 { v, w: 步行配速 m/s, a: [[lng,lat,秒],…] }。
+/* 几何条目里的派生数据：v1 = { w: 步行配速 m/s, a: [[lng,lat,秒],…] }（子圈表），
+ * v2 另带 o 起点、s 目标秒、r 下车步行上限，可以据此重算主几何。
  * 旧版本几何没有这一项：返回 null，子圈输入保持禁用，刷新一次后才有。 */
 function fetchGeomExtras(sig) {
     if (typeof LZString === 'undefined' || !sig) return null;
@@ -191,7 +228,7 @@ function fetchGeomExtras(sig) {
         var s = LZString.decompressFromUTF16(e.x);
         if (!s) return null;
         var v = JSON.parse(s);
-        return (v && v.v === 1 && v.a && v.a.length) ? v : null;
+        return (v && (v.v === 1 || v.v === 2) && v.a && v.a.length) ? v : null;
     } catch (err) { return null; }
 }
 
@@ -341,8 +378,11 @@ function onRefreshSelected() {
             stationWalkMax: old.stationWalkMax, subStep: old.subStep, createdAt: old.createdAt,
             onDone: function (ok, fresh) {
                 if (!ok && oldSig && oldPolys && oldPolys.length && !geomCache[oldSig]) {
-                    storeGeom(oldSig, oldPolys, oldExtras
-                        ? { arrivals: oldExtras.a, walkMs: oldExtras.w } : null);
+                    // 按原格式写回：v2 带起点/目标秒/步行上限，否则会退化成存多边形
+                    storeGeom(oldSig, oldPolys, oldExtras ? {
+                        arrivals: oldExtras.a, walkMs: oldExtras.w, origin: oldExtras.o,
+                        targetSec: oldExtras.s, stationRadius: oldExtras.r
+                    } : null);
                 }
                 done(ok, fresh);
             }
@@ -590,9 +630,11 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
                 circle.polygons.push(poly);
                 addPolygonOverlay(circle, poly);
             });
-            // 到站表与几何同条目缓存：之后改子圈间隔只重画，不再请求高德
-            var extras = (stats && stats.arrivals && stats.arrivals.length)
-                ? { arrivals: stats.arrivals, walkMs: stats.walkMs } : null;
+            // 到站表与几何同条目缓存：之后改子圈间隔只重画、重开页面也直接重算，不再请求高德
+            var extras = (stats && stats.arrivals && stats.arrivals.length) ? {
+                arrivals: stats.arrivals, walkMs: stats.walkMs, origin: stats.origin,
+                targetSec: stats.targetSec, stationRadius: stats.stationRadius
+            } : null;
             if (extras) { circle._arrivals = extras.arrivals; circle._walkMs = extras.walkMs; }
             storeGeom(geomSig, circle.polygons, extras);
             renderSubRings(circle);
