@@ -319,8 +319,7 @@ fetch('special-lines.json')
  *   - 距离跨度不足时退回按样本中位数估速，至少不让单个离群样本主导；
  *   - 候车优先按当前出发时段桶估，样本不足才用全线中位数，最后夹到该制式上限；
  *   - 建图使用逐线候车，而不是所有线路都固定 150 秒。
- * 口径带版本号，改口径时旧样本整体作废，否则新旧混算永远调不回来。 */
-var TP_SPEED_VER = 5;                                     // 1=含候车, 2=固定扣候车, 3=回归, 4=稳健斜率+时段候车+制式, 5=运行速度+每站罚时
+ * 口径变更时换缓存键，旧样本整体作废，避免新旧混算。 */
 /* 速度制式与学习参数。普通地铁、市域铁路、磁浮、轻轨的旅行速度相差一个数量级，
  * 不能共用 SUBWAY=[25,120] 一套范围：磁浮约 200km/h 运行速度会被普通地铁上限拒绝后退回 50；
  * 市域机场线初期 59km/40min（约 89km/h）会被 50 的 prior 严重低估；轻轨 20~25km/h
@@ -672,41 +671,39 @@ function tpMakeLzCache(storageKey, maxEntries, ttl, label, initialStore, localOn
         }
     };
 }
-var tpLineCache = tpMakeLzCache('house_tool_transit_line_cache', 160, 30 * 24 * 3600 * 1000, '线路站序');
+var tpLineCache = tpMakeLzCache('house_tool_transit_line_cache_v3', 160, 30 * 24 * 3600 * 1000, '线路站序');
 
 /* ---------- 城市级地铁线号上限 ----------
  * 编号缺口补查靠「已加载线路的最大编号」推缺口，但最坏情况是「最大那条线本身没加载」：
  * 首遍只到 14 号线时就永远补不到 15/18。没有缓存时向外多探 6 个编号，探到哪写下来，
  * 30 天内不再盲试不存在的线（19/20 这类），也保证每圈都能补齐已知最大编号内的空号。 */
-var TP_METRO_MAX_KEY = 'house_tool_metro_max';
+var TP_METRO_MAX_KEY = 'house_tool_metro_max_v3';
 var TP_METRO_MAX_TTL = 30 * 24 * 3600 * 1000;
 var TP_METRO_NONE_TTL = 7 * 24 * 3600 * 1000;   // 「该编号确实没有线路」的负面缓存，7 天后重试
 var tpMetroMax = loadJson(TP_METRO_MAX_KEY, {});
 if (!tpMetroMax || typeof tpMetroMax !== 'object') tpMetroMax = {};
 
 /* ---------- 逐线速度表（只读基线 + 每圈临时副本） ----------
- * 键 = 城市|速度制式|线路，值 = {v: 口径, s: [[米, 原始秒, 出发时段桶, 区间数], ...], ts}。
+ * 键 = 城市|速度制式|线路，值 = {s: [[米, 原始秒, 出发时段桶, 区间数], ...], ts}。
  * 存原始样本而非累计值，才能用回归把「候车（加性）」「停站罚时（按站数）」「运行速度
  * （乘性）」分开。区间数由导航段的 via_num+1 得到；样本超过上限时丢最旧的一半。
  * tpSpeedCache 是持久化基线，建圈期间只读；每个圈在 tpSpeedActive 上拿一份深拷贝，
  * 本圈导航学到的样本只进这份临时表，结束即丢弃——一个圈估出的速度永不改变另一个圈。 */
-var TP_SPEED_CACHE_KEY = 'house_tool_transit_line_speed';
+var TP_SPEED_CACHE_KEY = 'house_tool_transit_line_speed_v6';
 var TP_SPEED_CACHE_MAX = 400;
 var TP_SPEED_CACHE_TTL = 60 * 24 * 3600 * 1000;
 var tpSpeedCache = loadJson(TP_SPEED_CACHE_KEY, {});
 if (!tpSpeedCache || typeof tpSpeedCache !== 'object') tpSpeedCache = {};
-// 旧口径或已过期的整条记录直接丢弃，避免“过期样本占着 LRU、又永远查不到”。
-// 删过就把 dirty 置上，下次 persist 顺手把清理结果落盘。
-var tpSpeedDropped = 0;
+// 过期或坏条目启动时清掉，避免永远占着 LRU 名额。
+var tpSpeedDirty = false;
 Object.keys(tpSpeedCache).forEach(function (k) {
     var e = tpSpeedCache[k];
-    if (!e || e.v !== TP_SPEED_VER || !Array.isArray(e.s) || !e.s.length
+    if (!e || !Array.isArray(e.s) || !e.s.length
         || Date.now() - (e.ts || 0) > TP_SPEED_CACHE_TTL) {
         delete tpSpeedCache[k];
-        tpSpeedDropped++;
+        tpSpeedDirty = true;
     }
 });
-var tpSpeedDirty = tpSpeedDropped > 0;
 
 /* 建圈期间的可变上下文：逐线速度与发现类缓存都从只读基线复制一份，
  * 圈内读写临时副本，结束即丢弃。用计数而不是布尔，避免异常路径多调一次 end
@@ -719,7 +716,7 @@ function tpSpeedClone(src) {
         var e = src[k];
         if (!e) return;
         out[k] = {
-            v: e.v, ts: e.ts,
+            ts: e.ts,
             s: Array.isArray(e.s) ? e.s.map(function (x) { return x.slice ? x.slice() : x; }) : []
         };
     });
@@ -989,7 +986,7 @@ function tpBucketSamples(samples, adj, cls, bucket) {
     return { samples: s, adj: a, empty: !s.length };
 }
 function tpSpeedInfoFromEntry(e, cls, bucket, waitPrior) {
-    if (!e || e.v !== TP_SPEED_VER || !Array.isArray(e.s) || !e.s.length) return null;
+    if (!e || !Array.isArray(e.s) || !e.s.length) return null;
     if (Date.now() - (e.ts || 0) > TP_SPEED_CACHE_TTL) return null;
     var samples = e.s;
     var spec = TP_SPEED_SPEC[cls] || TP_SPEED_SPEC.SUBWAY;
@@ -1041,7 +1038,7 @@ function tpSpeedInfoFromEntry(e, cls, bucket, waitPrior) {
 }
 /* 只算「回归已经能定出候车」的线路，供城市候车先验用；不依赖 waitPrior，避免递归。 */
 function tpEntryFitWait(e, cls, bucket) {
-    if (!e || e.v !== TP_SPEED_VER || !Array.isArray(e.s) || !e.s.length) return 0;
+    if (!e || !Array.isArray(e.s) || !e.s.length) return 0;
     var spec = TP_SPEED_SPEC[cls] || TP_SPEED_SPEC.SUBWAY;
     var adj = tpSpeedAdjSamples(e.s, tpSpeedHopSec(cls));
     // 与速度估计同一口径：公交只看同桶样本；当前时段没有样本时不贡献城市候车先验
@@ -1122,9 +1119,8 @@ function tpLearnLineSpeed(cityKey, mode, name, distM, sec, bucket, type, hops) {
     var now = Date.now();
     var e = tpSpeedActive[ki.key];
     // 整条过期时先清空样本再收新观测，避免“新样本一到，整批老样本又复活”
-    if (!e || e.v !== TP_SPEED_VER || !Array.isArray(e.s)
-        || now - (e.ts || 0) > TP_SPEED_CACHE_TTL) {
-        e = tpSpeedActive[ki.key] = { s: [], v: TP_SPEED_VER };
+    if (!e || !Array.isArray(e.s) || now - (e.ts || 0) > TP_SPEED_CACHE_TTL) {
+        e = tpSpeedActive[ki.key] = { s: [] };
     }
     var b = String(bucket || '');
     // 同一圈里一条乘车段可能被重复回放，按 (距离,秒,时段,区间数) 去重。
@@ -1187,8 +1183,7 @@ function tpSpeedSig(city) {
             for (var j = 0; j < bs.length; j++) h = Math.imul(h ^ bs.charCodeAt(j), 16777619) >>> 0;
         }
     });
-    // 带口径版本：换了学习口径（如回归估候车）时签名随之变化，旧几何自动失效
-    return 'v' + TP_SPEED_VER + '|' + n + '|' + h.toString(36);
+    return n + '|' + h.toString(36);
 }
 
 /* ---------- 导航复核结果缓存 ----------
@@ -1483,30 +1478,6 @@ function tpNavPut(key, sec, kind, extra) {
     tpTrimByTime(tpNavCache, TP_NAV_CACHE_MAX, 't', 100);
     if (!tpSpeedLocalDepth) saveJson(TP_NAV_CACHE_KEY, tpNavCache);
 }
-/* 旧键带圈类型（6 段），新键已去掉：升级时按去 mode 合并，并把旧 s 落进对应构成，
- * 免得同一片区把已经查过的站全部重花一遍配额。 */
-(function migrateNavCache() {
-    var changed = false;
-    Object.keys(tpNavCache).forEach(function (k) {
-        var parts = k.split('|');
-        if (parts.length !== 6) return;
-        var old = tpNavCache[k];
-        delete tpNavCache[k];
-        changed = true;
-        var nk = parts.slice(0, 3).concat(parts.slice(4)).join('|');
-        if (!old || tpNavCache[nk]) return;
-        var mo = old.mo | 0;
-        var b = [null, null, null];
-        if (mo >= 0 && mo <= 2 && isFinite(old.s) && old.s > 0) b[mo] = old.s;
-        tpNavCache[nk] = {
-            s: old.s, t: old.t, mo: mo, q: parts[3],
-            pl: parts[3] === 'BUS' ? 'NS' : 'LT', b: b,
-            m: old.m, w: old.w
-        };
-    });
-    if (changed) saveJson(TP_NAV_CACHE_KEY, tpNavCache);
-})();
-
 /* 站点 → 线路表缓存：区域检索一次可覆盖周边多个站点，跨会话复用省配额 */
 var TP_STOP_CACHE_KEY = 'house_tool_transit_stop_cache';
 var TP_STOP_CACHE_MAX = 900;

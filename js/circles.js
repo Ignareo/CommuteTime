@@ -44,7 +44,7 @@ function tpAlgoSig() {
         String(tpBusExpressLikely) + '|' +
         tpSpecialSig() + '|' +
         String(tpFilterLineVariants) + '|' + String(tpUcKey) + '|' + String(tpUcPhaseBlocked) + '|' +
-        JSON.stringify(TP_SPEED_SPEC) + '|' + TP_SPEED_VER + '|' +
+        JSON.stringify(TP_SPEED_SPEC) + '|' +
         TP_NAV_CAP_MAX + '|' + TP_NAV_REFINE_CAP + '|' + TP_NAV_CAL_MAX + '|' +
         TP_NAV_REFINE_PER_LINE + '|' + TP_LINE_BIAS_MIN + '|' + TP_LINE_BIAS_MAX + '|' +
         TP_MAX_NAV_LINES + '|' + TP_MAX_BUS_AREA + '|' + TP_BUS_AREA_RATIO + '|' + TP_BUS_AREA_RADIUS + '|' +

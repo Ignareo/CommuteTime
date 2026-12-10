@@ -492,8 +492,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     }
 
     /* 线路名 → LineSearch（站序 + 折线），按「城市|线路名」缓存。
-     * 缓存命中与新响应都走 tpFilterLineVariants：旧版本可能已经把在建 20 号线写进缓存，
-     * 只拦新请求等于继续沿用错误线网。opts.gap 仅由编号缺口补查传入。 */
+     * 缓存命中与新响应都走 tpFilterLineVariants，避免在建线路混入线网。
+     * opts.gap 仅由编号缺口补查传入。 */
     function loadLineVariants(q, cb, opts) {
         var gap = !!(opts && opts.gap);
         // 专名线路的查询串可能与规范名不同（资阳线、机场线、S1、S4号线…）
@@ -506,16 +506,10 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         }
         var hit = tpLineCache.get(ck);
         if (hit) {
-            /* 旧缓存没有 v/stime 字段，盲查时无法判断是否在运营：删掉重查一次
-             * （每条线一次）。新缓存带 v:2，按存储的首末班字段过滤即可。 */
-            if (gap && hit.length && !(hit[0] && hit[0].v >= 2)) {
-                hit = null;
-            } else {
-                var f0 = tpFilterLineVariants(cityKey, q, hit, gap, false);
-                noteRejected(f0);
-                cb(f0.list.length ? f0.list : null, 'filtered');
-                return;
-            }
+            var f0 = tpFilterLineVariants(cityKey, q, hit, gap, false);
+            noteRejected(f0);
+            cb(f0.list.length ? f0.list : null, 'filtered');
+            return;
         }
         if (!AMap.LineSearch || !searchCity) { cb(null, 'error'); return; }
         amapRequest('线路查询', {
@@ -538,8 +532,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                         n: String(it.name || q),
                         t: String(it.type || ''),
                         s: stops.map(function (x) { return [x.name, x.location[0], x.location[1]]; }),
-                        p: normalizeLinePath(it.path) || [],
-                        v: 2
+                        p: normalizeLinePath(it.path) || []
                     };
                     // 只存有值的字段，控制 160 条线路缓存的体积
                     if (it.status !== undefined && it.status !== null) v.st = it.status;
@@ -2577,15 +2570,13 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     var gapDone = false, gapTried = [], gapLoaded = [], gapSkipped = [];
     function metroMaxCached() {
         var e = tpMetroMax[cityKey];
-        /* v:2 = 新口径：n 是「已经探测到的最大编号」，不是「已加载最大编号」。
-         * 旧缓存没有版本号，18 号线曾被在建过滤误杀后把上限钉在 14/17，之后 30 天不再补查 18。 */
-        if (e && e.v >= 2 && e.n > 0 && Date.now() - (e.t || 0) < TP_METRO_MAX_TTL) return e;
+        if (e && e.n > 0 && Date.now() - (e.t || 0) < TP_METRO_MAX_TTL) return e;
         return null;
     }
     function metroMaxEntry() {
         var e = tpMetroMax[cityKey];
-        if (!e || e.v < 2 || Date.now() - (e.t || 0) > TP_METRO_MAX_TTL) {
-            e = tpMetroMax[cityKey] = { n: 0, v: 2, none: {}, t: Date.now() };
+        if (!e || Date.now() - (e.t || 0) > TP_METRO_MAX_TTL) {
+            e = tpMetroMax[cityKey] = { n: 0, none: {}, t: Date.now() };
         }
         return e;
     }
