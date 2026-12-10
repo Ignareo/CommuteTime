@@ -166,8 +166,7 @@ function applyState(state, merge) {
     var res = { addedCompanies: 0, addedCircles: 0, skipped: 0, queued: 0, hit: 0,
         invalid: 0, duplicate: 0, noSig: 0 };
     // 只接受当前 v4 结构；老 A/B 格式与 v-less 包不再迁移，避免无签名圈悄悄排进异步队列
-    if (!state || typeof state !== 'object' || state.v !== 4 ||
-        !Array.isArray(state.companies) || !Array.isArray(state.circles)) return res;
+    if (!isUsableState(state)) return res;
     // 交集/差集开关先恢复：圈是异步加载的，每个圈加载完 afterCirclesChanged 都会重算
     var prevIntersect = intersectOnly, prevDiff = diffOnly;
     if (state.intersectOnly !== undefined) {
@@ -316,38 +315,66 @@ function applyState(state, merge) {
     return res;
 }
 
+function isUsableState(s) {
+    return !!(s && typeof s === 'object' && s.v === 4 &&
+        Array.isArray(s.companies) && Array.isArray(s.circles));
+}
+function parseLegacyState(raw) {
+    if (!raw) return null;
+    var s;
+    try { s = JSON.parse(raw); } catch (e) {
+        try { s = JSON.parse(LZString.decompressFromUTF16(raw)); } catch (e2) { return null; }
+    }
+    return isUsableState(s) ? s : null;
+}
+
 function restoreState() {
     var raw = localStorage.getItem('house_tool_state');
-    if (!raw) {
+    var backup = safeLocalGet('house_tool_state_corrupt');
+    var state = loadJson('house_tool_state', null);
+    var recovered = false, cleaned = false;
+    if (!isUsableState(state)) {
+        // 旧版裸 JSON 存档（或已备份的旧值）直接按当前格式写回，成功后清掉备份
+        state = parseLegacyState(raw) || parseLegacyState(backup);
+        if (state) {
+            recovered = true;
+            if (saveJson('house_tool_state', state)) {
+                try { localStorage.removeItem('house_tool_state_corrupt'); cleaned = true; } catch (e) { /* ignore */ }
+            }
+        }
+    }
+    if (!state) {
         // 默认起点：东方明珠广播电视塔
         addCompany(new AMap.LngLat(121.4997, 31.2397), '东方明珠广播电视塔', true);
         renderCompanySelects(); renderChips(); return;
     }
     try {
-        var state = loadJson('house_tool_state', null);
-        if (!state || !Array.isArray(state.companies)) throw new Error('bad state');
-        var circlesN = (state.circles || []).length;
+        if (!isUsableState(state)) throw new Error('bad state');
+        var circlesN = state.circles.length;
         var res = applyState(state, false);
         // 排查「每次刷新都要重算」：命中/缺失各几个、压缩库是否加载、缓存里有多少条目
         window.__restoreDebug = {
-            circles: circlesN, hit: res.hit, miss: res.queued,
+            circles: circlesN, hit: res.hit, miss: res.queued, recovered: recovered, cleaned: cleaned,
             geomEntries: Object.keys(geomCache).length,
             lzString: (typeof LZString !== 'undefined')
         };
         if (circlesN) {
-            var msg = '已恢复上次的起点位置与等时圈';
+            var msg = cleaned ? '已从旧存档自动恢复并清理备份；'
+                : (recovered ? '已从旧存档自动恢复；' : '');
             if (res.queued) {
-                msg = '已恢复 ' + res.addedCircles + ' 个等时圈，其中 ' + res.queued +
+                msg += '已恢复 ' + res.addedCircles + ' 个等时圈，其中 ' + res.queued +
                     ' 个没有可复用的本地几何，已标「待计算」：勾选后点「刷新选中圈」才会重算（刷新页面不再自动耗配额）';
                 // 压缩库没加载时几何永远读不出来，用户只会看到「每次都得重算」，这里点明原因
                 if (typeof LZString === 'undefined') msg += '。lz-string 未加载，几何缓存整体不可用';
+            } else {
+                msg += '已恢复上次的起点位置与等时圈';
             }
             // 恢复过程本身不再发请求，提示无需等待
             setTimeout(function () { toast(msg, res.queued ? 9000 : 3000); }, 600);
         }
     } catch (e) {
         // 坏存档不能静默变成空方案，更不能让后续 saveState 把原值覆盖掉
-        try { localStorage.setItem('house_tool_state_corrupt', raw); } catch (e2) { /* ignore */ }
+        if (raw) { try { localStorage.setItem('house_tool_state_corrupt', raw); } catch (e2) { /* ignore */ } }
         if (!companyList().length) addCompany(new AMap.LngLat(121.4997, 31.2397), '东方明珠广播电视塔', true);
         renderCompanySelects(); renderChips();
         window.__restoreDebug = { error: 'bad state', geomEntries: Object.keys(geomCache).length,
