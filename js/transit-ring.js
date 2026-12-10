@@ -2909,11 +2909,15 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 navMid: n.navMid,
                 // 半径从站台中心量起，加 TP_STATION_RADIUS_PAD 补出站/上地面的几十米：
                 // 剩余 1~2 分钟时最小半径 120m 会差这几十米，酒店/小区常在圈外。
-                radius: Math.min(stationRadius,
-                    Math.max(TP_STATION_RADIUS_MIN, remain * walkMs / TP_DETOUR) + TP_STATION_RADIUS_PAD)
+                radius: tpStationDiskRadius(remain, walkMs, stationRadius)
             });
         });
         if (!stList.length) { terminate(false, '目标时长内没有可达的公交/地铁站点'); return; }
+        /* 子圈复用这份到站表：只留坐标与到站秒（已含导航锚点/偏差修正），
+         * 跟几何一起写进缓存。之后改子圈间隔只重算几何，不再请求高德。 */
+        var arrivals = stList.map(function (s) {
+            return [Math.round(s.lng * 1e5) / 1e5, Math.round(s.lat * 1e5) / 1e5, Math.round(s.arrival)];
+        });
         var originR = targetSec * walkMs / TP_DETOUR;
         // 覆盖只从「能下车的地方」辐射：起点步行盘 + 各可达站的剩余步行盘，不填线路走廊
         var polys = tpIsochronePolygons(origin, originR, stList);
@@ -2988,7 +2992,9 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         tpSpeedEndCircle();
         finished = true;
         onDone(polys, false, null, {
-            lines: routeCount, stations: stList.length, calls: calls, nav: navCalls
+            lines: routeCount, stations: stList.length, calls: calls, nav: navCalls,
+            // 子圈派生数据：到站表与本次步行配速，随几何一起进缓存（不额外请求）
+            arrivals: arrivals, walkMs: walkMs
         });
     }
 

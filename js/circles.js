@@ -8,6 +8,14 @@ var geomCache = {};
 var GEOM_CACHE_KEY = 'house_tool_circle_geom';
 var GEOM_CACHE_MAX = 80;
 var geomCacheWarned = false;
+/* 子圈配色只表示级别（由短到长），与主圈颜色解耦：父圈换色不会把级别抹平。
+ * 用相对主圈时长的连续渐变（绿→黄→橙→红），单条 59′ 子圈也不会被画成绿色。 */
+var SUB_RING_COLORS = [[5, 150, 105], [101, 163, 13], [202, 138, 4], [234, 88, 12], [220, 38, 38]];
+var CIRCLE_FILL_OPACITY = 0.2;
+/* 子圈按「本级减更短一级」的色带填充；主圈在有色带时压淡，
+ * 否则两层半透明叠在一起会让色带发灰。 */
+var SUB_RING_FILL_OPACITY = 0.3;
+var SUB_RING_MAIN_FILL = 0.1;
 // 孔洞面积标注：只显示、不参与几何；按当前勾选（visible）的圈重建
 var showHoleAreas = false;
 var holeAreaLabels = [];
@@ -18,7 +26,8 @@ var holeAreaLabels = [];
 var _tpAlgoSig = null;
 function tpAlgoSig() {
     if (_tpAlgoSig !== null) return _tpAlgoSig;
-    var src = String(buildTransitPreciseRing) + '|' + String(tpMakeHeap) + '|' +
+    var src = String(buildTransitPreciseRing) + '|' + String(tpStationDiskRadius) + '|' +
+        String(tpMakeHeap) + '|' +
         String(tpSpeedFit) + '|' + String(tpSpeedWaitFor) + '|' + String(tpLineSpeedInfo) + '|' +
         String(tpSpeedInfoFromEntry) + '|' + String(tpSpeedHopSec) + '|' +
         String(tpLearnLineSpeed) + '|' + String(tpSpeedCacheMedian) + '|' +
@@ -139,10 +148,20 @@ function persistGeomCache() {
     return false;
 }
 
-function storeGeom(sig, polygons) {
+function storeGeom(sig, polygons, extras) {
     if (typeof LZString === 'undefined' || !sig || !polygons || !polygons.length) return;
     try {
-        geomCache[sig] = { t: Date.now(), g: LZString.compressToUTF16(JSON.stringify(polygons)) };
+        var e = { t: Date.now(), g: LZString.compressToUTF16(JSON.stringify(polygons)) };
+        /* 实时圈的到站表跟几何同条目存：子圈只靠它派生，改间隔不再请求高德。
+         * 压缩失败时仍保留主几何（子圈数据丢了只影响子圈，不能连圈一起丢）。 */
+        if (extras && extras.arrivals && extras.arrivals.length) {
+            try {
+                e.x = LZString.compressToUTF16(JSON.stringify({
+                    v: 1, w: extras.walkMs, a: extras.arrivals
+                }));
+            } catch (err) { /* ignore */ }
+        }
+        geomCache[sig] = e;
         var keys = Object.keys(geomCache).sort(function (a, b) { return geomCache[a].t - geomCache[b].t; });
         while (keys.length > GEOM_CACHE_MAX) { delete geomCache[keys.shift()]; }
     } catch (e) {
@@ -160,6 +179,20 @@ function fetchGeom(sig) {
     // 几何不设时间过期；readCompressedEntry 仍负责清理解压失败/坏数据。
     return readCompressedEntry(geomCache, sig, Infinity, persistGeomCache,
         function (polys) { return !!(polys && polys.length); });
+}
+
+/* 实时圈几何条目里的子圈派生数据 { v, w: 步行配速 m/s, a: [[lng,lat,秒],…] }。
+ * 旧版本几何没有这一项：返回 null，子圈输入保持禁用，刷新一次后才有。 */
+function fetchGeomExtras(sig) {
+    if (typeof LZString === 'undefined' || !sig) return null;
+    var e = geomCache[sig];
+    if (!e || !e.x) return null;
+    try {
+        var s = LZString.decompressFromUTF16(e.x);
+        if (!s) return null;
+        var v = JSON.parse(s);
+        return (v && v.v === 1 && v.a && v.a.length) ? v : null;
+    } catch (err) { return null; }
 }
 
 function fmtTime(ts) {
@@ -252,7 +285,8 @@ function onRetimeSelected() {
         addCircleFrom(old.companyId, old.mode, m, false, {
             color: old.color, precise: old.precise, dataMode: old.dataMode,
             departBucket: old.departBucket, departPin: old.departPin,
-            stationWalkMax: old.stationWalkMax, createdAt: old.createdAt, onDone: done
+            stationWalkMax: old.stationWalkMax, subStep: old.subStep,
+            createdAt: old.createdAt, onDone: done
         });
     });
 }
@@ -269,7 +303,10 @@ function onRecolorSelected() {
     }
     sels.forEach(function (c, i) {
         c.color = pool[i % pool.length];
-        c.overlays.forEach(function (o) { o.setOptions({ fillColor: c.color, strokeColor: c.color }); });
+        c.overlays.forEach(function (o) {
+            // 子圈颜色表示级别，不跟主圈换色，否则由内到外的色阶会一起变没
+            if (!o._sub) o.setOptions({ fillColor: c.color, strokeColor: c.color });
+        });
     });
     renderCircleList();
     refreshRegions();       // 差集层颜色在建层时固化，换色后要重建
@@ -301,15 +338,17 @@ function onRefreshSelected() {
         // 失败/取消要把旧几何还回它自己的签名，否则刷新页面后旧圈会变成「待计算」
         var oldSig = old.geomSig || curSig;
         var oldPolys = fetchGeom(oldSig) || old.polygons;
+        var oldExtras = fetchGeomExtras(oldSig);
         if (curSig && geomCache[curSig]) { delete geomCache[curSig]; persistGeomCache(); }
         addCircleFrom(old.companyId, old.mode, old.minutes, false, {
             color: old.color, precise: old.precise, dataMode: old.dataMode,
             departBucket: old.departBucket, departPin: old.departPin,
             // 圈自己的步行上限也要随刷新保留，否则 1500m 的旧圈会被悄悄按默认 900m 重算
-            stationWalkMax: old.stationWalkMax, createdAt: old.createdAt,
+            stationWalkMax: old.stationWalkMax, subStep: old.subStep, createdAt: old.createdAt,
             onDone: function (ok, fresh) {
                 if (!ok && oldSig && oldPolys && oldPolys.length && !geomCache[oldSig]) {
-                    storeGeom(oldSig, oldPolys);
+                    storeGeom(oldSig, oldPolys, oldExtras
+                        ? { arrivals: oldExtras.a, walkMs: oldExtras.w } : null);
                 }
                 done(ok, fresh);
             }
@@ -348,6 +387,9 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
             ? (clampStationRadius(opts.stationWalkMax) || TP_STATION_RADIUS_MAX)
             : TP_STATION_RADIUS_MAX;
     }
+    /* 子圈间隔只是显示属性，不进 geomSig：同一份到站表能派生任意间隔，
+     * 改它只重画几何，不重算、不请求高德。 */
+    var subStep = clampSubStep((opts && opts.subStep), minutes);
     // 出发时段随圈快照：缓存/签名按它隔离，标签也要显示本圈算的是哪个时段。
     // 恢复存档沿用圈自己的（老存档没有 departPin = 当时确实是「现在出发」），新建才取当前选择
     var savedBucket = (opts && opts.departBucket) || '';
@@ -370,6 +412,7 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
         label: circleLabel(comp, mode, minutes, !isTransit && !precise, precise, 0, dataMode, stationWalkMax, departBucket, departPin),
         mode: mode, minutes: minutes, color: color, approx: !isTransit && !precise, precise: precise,
         dataMode: dataMode, stationWalkMax: stationWalkMax, departBucket: departBucket, departPin: departPin,
+        subStep: subStep, subRings: [],
         geomSig: geomSig,
         polygons: [], overlays: [], visible: true, areaM2: 0
     };
@@ -381,6 +424,10 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
     if (hitPolys) {
         circle.polygons = hitPolys;
         hitPolys.forEach(function (poly) { addPolygonOverlay(circle, poly); });
+        // 旧版本缓存没有到站表：子圈输入保持禁用，刷新一次后才有
+        var hitExtras = fetchGeomExtras(geomSig);
+        if (hitExtras) { circle._arrivals = hitExtras.a; circle._walkMs = Number(hitExtras.w) || 0; }
+        renderSubRings(circle);
         refreshCircleLabel(circle);
         // 批量恢复：解压/装配是毫秒级，无需逐圈拉镜头与重算交集，由调用方统一收尾一次
         if (!(opts && opts.deferFit)) fitCircle(circle);
@@ -559,7 +606,12 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
                 circle.polygons.push(poly);
                 addPolygonOverlay(circle, poly);
             });
-            storeGeom(geomSig, circle.polygons);
+            // 到站表与几何同条目缓存：之后改子圈间隔只重画，不再请求高德
+            var extras = (stats && stats.arrivals && stats.arrivals.length)
+                ? { arrivals: stats.arrivals, walkMs: stats.walkMs } : null;
+            if (extras) { circle._arrivals = extras.arrivals; circle._walkMs = extras.walkMs; }
+            storeGeom(geomSig, circle.polygons, extras);
+            renderSubRings(circle);
             refreshCircleLabel(circle);
             fitCircle(circle);
             afterCirclesChanged(false);
@@ -645,7 +697,7 @@ function addPolygonOverlay(circle, rings) {
     var polygon = new AMap.Polygon({
         path: rings,
         fillColor: circle.color,
-        fillOpacity: 0.2,
+        fillOpacity: CIRCLE_FILL_OPACITY,
         strokeColor: circle.color,
         strokeOpacity: 0.9,
         strokeWeight: 2,
@@ -654,6 +706,280 @@ function addPolygonOverlay(circle, rings) {
     polygon.setMap(map);
     if (circle.visible === false || regionsActive()) polygon.hide();
     circle.overlays.push(polygon);
+}
+
+/* 子圈间隔：0/非法/不小于主圈时长 → 关闭；级别条数由 tpSubLevels 统一封顶 */
+function clampSubStep(v, minutes) {
+    var n = Math.floor(Number(v));
+    if (!isFinite(n) || n < 1 || n >= minutes) return 0;
+    return n;
+}
+
+function clearSubOverlays(c) {
+    var keep = [];
+    (c.overlays || []).forEach(function (o) {
+        if (o && o._sub) { o.setMap(null); return; }
+        keep.push(o);
+    });
+    c.overlays = keep;
+    c.subRings = [];
+    c._subLabels = [];
+}
+
+function subRingColor(min, minutes) {
+    var n = Math.max(1, Number(minutes) || 1);
+    var t = Math.max(0, Math.min(1, Number(min) / n));
+    var x = t * (SUB_RING_COLORS.length - 1);
+    var i = Math.min(SUB_RING_COLORS.length - 2, Math.floor(x));
+    var f = x - i, a = SUB_RING_COLORS[i], b = SUB_RING_COLORS[i + 1];
+    function mix(k) { return Math.round(a[k] + (b[k] - a[k]) * f); }
+    return 'rgb(' + mix(0) + ',' + mix(1) + ',' + mix(2) + ')';
+}
+
+/* 子圈色带：每个级别只保留「本级 − 更短一级」的区域，避免半透明填充层层叠加后
+ * 颜色发浑。裁剪库未加载时返回 null，调用方退回只描边（与旧版一致）。 */
+function subRingBands(subs) {
+    if (!subs || !subs.length || typeof polygonClipping === 'undefined') return null;
+    var bands = [], prev = null;
+    for (var i = 0; i < subs.length; i++) {
+        var cur = toClosedMP(subs[i].polygons);
+        var band = cur;
+        if (prev) {
+            try { band = cleanMP(polygonClipping.difference(cur, prev)); }
+            catch (err) { return null; }
+        }
+        bands.push({ min: subs[i].min, polygons: band || [] });
+        prev = cur;
+    }
+    return bands;
+}
+
+/* 子圈覆盖物：填充层压在主圈之上、描边层再压一层；只做显示，点击继续落到地图。 */
+function addSubOverlay(c, path, color, filled) {
+    var overlay = new AMap.Polygon({
+        path: path,
+        fillColor: color,
+        fillOpacity: filled ? SUB_RING_FILL_OPACITY : 0,
+        strokeColor: color,
+        strokeOpacity: filled ? 0 : 0.95,
+        strokeWeight: filled ? 0 : 2,
+        zIndex: filled ? 58 : 60,
+        bubble: true
+    });
+    overlay._sub = true;
+    overlay.setMap(map);
+    if (c.visible === false || regionsActive()) overlay.hide();
+    c.overlays.push(overlay);
+}
+
+/* AMap 的 LngLat 在不同来源下可能是属性（.lng/.lat）或方法（getLng()/getLat()），
+ * 这里统一取成数组，避免 map.getCenter()/getBounds() 在某个版本上取到 undefined。 */
+function subRingLngLat(p) {
+    if (!p) return null;
+    var lng = (typeof p.getLng === 'function') ? p.getLng() : p.lng;
+    var lat = (typeof p.getLat === 'function') ? p.getLat() : p.lat;
+    return (isFinite(lng) && isFinite(lat)) ? [lng, lat] : null;
+}
+
+/* Liang-Barsky：把线段裁到视野矩形内，返回第一个交点；完全在外面返回 null。
+ * 高倍缩放下边界可能只以一条穿过视野、两端顶点都在视野外的线段出现，
+ * 只按顶点/投影会漏掉，必须用线段与矩形的交点兜底。 */
+function subRingClipSeg(ax, ay, bx, by, minX, minY, maxX, maxY) {
+    var t0 = 0, t1 = 1;
+    var dx = bx - ax, dy = by - ay;
+    var p = [-dx, dx, -dy, dy];
+    var q = [ax - minX, maxX - ax, ay - minY, maxY - ay];
+    for (var i = 0; i < 4; i++) {
+        if (p[i] === 0) {
+            if (q[i] < 0) return null;
+            continue;
+        }
+        var r = q[i] / p[i];
+        if (p[i] < 0) {
+            if (r > t1) return null;
+            if (r > t0) t0 = r;
+        } else {
+            if (r < t0) return null;
+            if (r < t1) t1 = r;
+        }
+    }
+    return [ax + t0 * dx, ay + t0 * dy];
+}
+
+/* 子圈时间标签：在本级所有外环上找离当前视野中心最近的边界点（按线段投影）。
+ * 优先取落在视野内的点：只要这段边界在屏幕里，标签就一定在屏幕里；
+ * 视野内没有边界（视角完全在圈内/圈外）时才退到全图最近点。 */
+function subRingLabelPoint(polygons, center, bounds) {
+    var best = null, bestD = Infinity;
+    var inBest = null, inD = Infinity;
+    var mLng = 111320 * Math.cos(center[1] * Math.PI / 180);
+    var mLat = 110540;
+    var sw = null, ne = null;
+    if (bounds && bounds.getSouthWest && bounds.getNorthEast) {
+        sw = subRingLngLat(bounds.getSouthWest());
+        ne = subRingLngLat(bounds.getNorthEast());
+    }
+    function consider(lng, lat, d) {
+        if (sw && ne && lng >= sw[0] && lng <= ne[0] && lat >= sw[1] && lat <= ne[1]) {
+            if (d < inD) { inD = d; inBest = [lng, lat]; }
+        }
+        if (d < bestD) { bestD = d; best = [lng, lat]; }
+    }
+    (polygons || []).forEach(function (poly) {
+        var ring = poly && poly[0];
+        if (!ring || ring.length < 3) return;
+        for (var i = 0; i < ring.length; i++) {
+            var a = ring[i], b = ring[(i + 1) % ring.length];
+            var ax = (a[0] - center[0]) * mLng, ay = (a[1] - center[1]) * mLat;
+            var bx = (b[0] - center[0]) * mLng, by = (b[1] - center[1]) * mLat;
+            var dx = bx - ax, dy = by - ay;
+            var l2 = dx * dx + dy * dy;
+            var t = l2 > 0 ? -(ax * dx + ay * dy) / l2 : 0;
+            if (t < 0) t = 0; else if (t > 1) t = 1;
+            var qx = ax + t * dx, qy = ay + t * dy;
+            consider(center[0] + qx / mLng, center[1] + qy / mLat, qx * qx + qy * qy);
+            // 绝大多数线段离视野很远，先用包围盒挡掉，避免每个顶点都跑一遍裁剪
+            if (sw && ne &&
+                Math.max(a[0], b[0]) >= sw[0] && Math.min(a[0], b[0]) <= ne[0] &&
+                Math.max(a[1], b[1]) >= sw[1] && Math.min(a[1], b[1]) <= ne[1]) {
+                var cp = subRingClipSeg(a[0], a[1], b[0], b[1], sw[0], sw[1], ne[0], ne[1]);
+                if (cp) {
+                    var cx = (cp[0] - center[0]) * mLng, cy = (cp[1] - center[1]) * mLat;
+                    consider(cp[0], cp[1], cx * cx + cy * cy);
+                }
+            }
+        }
+    });
+    return inBest || best;
+}
+
+function positionCircleSubLabels(c) {
+    var list = c && c._subLabels;
+    if (!list || !list.length) return;
+    var center = null, bounds = null;
+    if (map && map.getCenter) {
+        center = subRingLngLat(map.getCenter());
+    }
+    if (map && map.getBounds) {
+        try { bounds = map.getBounds(); } catch (e) { bounds = null; }
+    }
+    if (!center) {
+        var comp = companies[c.companyId];
+        if (!comp || !comp.lnglat) return;
+        center = [comp.lnglat.lng, comp.lnglat.lat];
+    }
+    list.forEach(function (item) {
+        var pt = subRingLabelPoint(item.polygons, center, bounds);
+        if (pt) item.text.setPosition(pt);
+    });
+}
+
+function positionSubRingLabels() {
+    circles.forEach(positionCircleSubLabels);
+}
+
+var subLabelBound = false;
+function bindSubLabelEvents() {
+    if (subLabelBound || !map || !map.on) return;
+    subLabelBound = true;
+    map.on('moveend', positionSubRingLabels);
+    map.on('zoomend', positionSubRingLabels);
+}
+
+/* 每级一个白底彩色边框的时间胶囊，压在所有子圈覆盖物之上；点击仍落到地图。 */
+function addSubLabel(c, min, polygons) {
+    var color = subRingColor(min, c.minutes);
+    var comp = companies[c.companyId];
+    var start = (comp && comp.lnglat)
+        ? [comp.lnglat.lng, comp.lnglat.lat]
+        : polygons[0][0][0];
+    var text = new AMap.Text({
+        text: min + '′',
+        position: start,
+        anchor: 'center',
+        zIndex: 65,
+        bubble: true,
+        style: {
+            'background-color': 'rgba(255,255,255,0.94)',
+            'border': '1px solid ' + color,
+            'border-radius': '9px',
+            'color': color,
+            'font-size': '11px',
+            'font-weight': '600',
+            'line-height': '15px',
+            'padding': '1px 6px',
+            'white-space': 'nowrap',
+            'box-shadow': '0 1px 3px rgba(0,0,0,0.18)'
+        }
+    });
+    text._sub = true;
+    text.setMap(map);
+    if (c.visible === false || regionsActive()) text.hide();
+    c.overlays.push(text);
+    return { min: min, polygons: polygons, text: text };
+}
+
+/* 用本圈缓存的到站表重画子圈；纯本地计算，不产生任何高德请求。
+ * 有裁剪库时按级别填色带（短→长 绿→红），否则退回只描边；每级再放一个时间胶囊，
+ * 位置随视野变化重定位。没有到站表或间隔为 0 时只清空。
+ * 到站表复用主圈结果：每级只是重新截断站点、收窄步行盘，几何随目标时长单调收窄。 */
+function renderSubRings(c) {
+    if (!c) return;
+    clearSubOverlays(c);
+    window.__subDebug = {
+        circle: c.id, minutes: c.minutes, step: c.subStep || 0, levels: [], polygons: 0,
+        bands: 0, labels: 0, arrivals: (c._arrivals && c._arrivals.length) || 0, ms: 0
+    };
+    var comp = companies[c.companyId];
+    var levels = tpSubLevels(c.minutes, c.subStep);
+    var subs = [];
+    var t0 = Date.now();
+    if (comp && comp.lnglat && c._arrivals && c._arrivals.length && levels.length) {
+        var walkMs = Number(c._walkMs) > 0 ? Number(c._walkMs) : currentWalkSpeed() / 3.6;
+        var stationRadius = c.stationWalkMax || TP_STATION_RADIUS_MAX;
+        subs = tpSubRings([comp.lnglat.lng, comp.lnglat.lat], c._arrivals,
+            levels, walkMs, stationRadius);
+        c.subRings = subs;
+        window.__subDebug.levels = subs.map(function (s) { return s.min; });
+        window.__subDebug.polygons = subs.reduce(function (n, s) { return n + s.polygons.length; }, 0);
+    }
+    var bands = subRingBands(subs);
+    window.__subDebug.ms = Date.now() - t0;
+    // 主圈填充让位给色带；关闭子圈或色带不可用时恢复原浓度
+    if (c.dataMode === 'precise') {
+        c.overlays.forEach(function (o) {
+            if (!o._sub) o.setOptions({ fillOpacity: bands ? SUB_RING_MAIN_FILL : CIRCLE_FILL_OPACITY });
+        });
+    }
+    if (!subs.length) return;
+    if (bands) {
+        window.__subDebug.bands = bands.reduce(function (n, b) { return n + b.polygons.length; }, 0);
+        bands.forEach(function (b) {
+            var color = subRingColor(b.min, c.minutes);
+            b.polygons.forEach(function (poly) { addSubOverlay(c, poly, color, true); });
+        });
+    }
+    // 每级实际边界都描一遍：有填充时压住裁剪缝，没有裁剪库时就是全部显示
+    subs.forEach(function (s) {
+        var color = subRingColor(s.min, c.minutes);
+        s.polygons.forEach(function (poly) { addSubOverlay(c, poly, color, false); });
+    });
+    c._subLabels = subs.map(function (s) { return addSubLabel(c, s.min, s.polygons); });
+    window.__subDebug.labels = c._subLabels.length;
+    bindSubLabelEvents();
+    positionCircleSubLabels(c);
+}
+
+function onSubStepChange(c, inp) {
+    var raw = Math.floor(Number(inp.value));
+    if (!isFinite(raw) || raw < 0) raw = 0;
+    var v = clampSubStep(raw, c.minutes);
+    if (raw > 0 && v !== raw) toast('子圈间隔需小于圈时长 ' + c.minutes + ' 分钟');
+    c.subStep = v;
+    inp.value = String(v);
+    renderSubRings(c);
+    refreshCircleLabel(c);
+    saveState();
 }
 
 /* ============ 孔洞面积标注 ============
@@ -827,9 +1153,40 @@ function renderCircleList() {
             removeCircle(c.id);
             saveState();
         };
+        /* 子圈间隔只对实时线网圈有意义：旧到达圈的接口只回一张整圈图，没有逐站到达时间。
+         * 输入框直接改显示，不重建圈、不耗配额；没有到站表的旧缓存先禁用并说明原因。 */
+        var subCtl = null;
+        if (c.dataMode === 'precise') {
+            subCtl = document.createElement('label');
+            subCtl.className = 'sub-ring-ctl';
+            var subLevels = c.subStep ? tpSubLevels(c.minutes, c.subStep) : [];
+            var hasGeom = !!(c.polygons && c.polygons.length);
+            subCtl.title = (c._arrivals && c._arrivals.length)
+                ? '子圈间隔（分钟，0=关闭，最多 8 条）。由本圈已有的到站时间派生，不额外请求高德；改间隔只重画。' +
+                    (subLevels.length ? ' 当前：' + subLevels.join('/') + '′。' : '')
+                : (hasGeom
+                    ? '本圈缓存没有到站时间（旧版本生成的圈），刷新一次后即可生成子圈'
+                    : '圈尚未计算，完成计算后即可生成子圈');
+            var subTxt = document.createElement('span');
+            subTxt.textContent = '子圈';
+            var subInp = document.createElement('input');
+            subInp.type = 'number';
+            subInp.min = '0';
+            subInp.max = String(Math.max(0, c.minutes - 1));
+            subInp.step = '1';
+            subInp.value = String(c.subStep || 0);
+            subInp.disabled = !(c._arrivals && c._arrivals.length);
+            subInp.onchange = function () { onSubStepChange(c, subInp); };
+            var subUnit = document.createElement('span');
+            subUnit.textContent = '′';
+            subCtl.appendChild(subTxt);
+            subCtl.appendChild(subInp);
+            subCtl.appendChild(subUnit);
+        }
         div.appendChild(check);
         div.appendChild(dot);
         div.appendChild(label);
+        if (subCtl) div.appendChild(subCtl);
         div.appendChild(delBtn);
         if (c.visible === false) div.style.opacity = '0.5';
         box.appendChild(div);
@@ -1011,6 +1368,7 @@ function refreshCircleLabel(c) {
     // 有几何就不再是「待计算」；恢复存档时缺几何的圈靠这个标记提示用户手动重算
     if (c.polygons && c.polygons.length) c.pendingCompute = false;
     c.label = circleLabel(comp, c.mode, c.minutes, c.approx, c.precise, c.areaM2, c.dataMode, c.stationWalkMax, c.departBucket, c.departPin);
+    if (c.subStep && c.subRings && c.subRings.length) c.label += ' · 子圈' + c.subStep + '′';
     if (c.pendingCompute) c.label += ' · 待计算';
     renderCircleList();
 }

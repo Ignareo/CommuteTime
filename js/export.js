@@ -120,7 +120,7 @@ function buildState() {
                 id: c.id, createdAt: c.createdAt || 0, companyId: c.companyId, mode: c.mode, minutes: c.minutes,
                 color: c.color, visible: c.visible, precise: !!c.precise,
                 dataMode: c.dataMode || '', geomSig: c.geomSig || '', stationWalkMax: c.stationWalkMax || 0,
-                departBucket: c.departBucket || '', departPin: c.departPin || ''
+                departBucket: c.departBucket || '', departPin: c.departPin || '', subStep: c.subStep || 0
             };
         })
     };
@@ -252,6 +252,14 @@ function applyState(state, merge) {
                 if (polys && polys.length) {
                     ex.circle.polygons = polys;
                     polys.forEach(function (p) { addPolygonOverlay(ex.circle, p); });
+                    // 包内圈可能带不同的子圈间隔；几何命中就只重画子圈，不再请求高德
+                    ex.circle.subStep = clampSubStep(c.subStep, ex.circle.minutes);
+                    var exExtra = fetchGeomExtras(sig);
+                    if (exExtra) {
+                        ex.circle._arrivals = exExtra.a;
+                        ex.circle._walkMs = Number(exExtra.w) || 0;
+                    }
+                    renderSubRings(ex.circle);
                     refreshCircleLabel(ex.circle);
                     batchOverlays = ex.circle.overlays;
                     batchCount++;
@@ -263,7 +271,7 @@ function applyState(state, merge) {
             }
             existingSigs[sig] = { circle: null, hasGeom: false };
         }
-        var opts = { color: c.color, dataMode: dataMode, geomSig: sig, departBucket: c.departBucket || '', departPin: c.departPin || '' };
+        var opts = { color: c.color, dataMode: dataMode, geomSig: sig, departBucket: c.departBucket || '', departPin: c.departPin || '', subStep: c.subStep || 0 };
         if (c.createdAt) opts.createdAt = c.createdAt;
         if (c.stationWalkMax) opts.stationWalkMax = c.stationWalkMax;
         if (c.precise !== undefined) opts.precise = !!c.precise;   // v2 及更早无此字段 → 沿用勾选框
@@ -373,6 +381,8 @@ function collectGeomForExport(state) {
         var e = geomCache[storedKey];
         if (!e || !e.g) return;
         out[storedKey] = { t: e.t, g: e.g };
+        // 到站表一并带走：导入端也能零请求派生/调整子圈
+        if (e.x) out[storedKey].x = e.x;
     });
     return out;
 }
@@ -442,6 +452,7 @@ function mergeGeomCache(geomMap) {
         if (!e || !e.g || !e.t) return;
         if (geomCache[k]) return;                 // 本地已有则保留本地版本
         geomCache[k] = { t: now, g: e.g };        // 存入时间以本次导入为准
+        if (e.x) geomCache[k].x = e.x;            // 到站表随几何一起导入，子圈无需重算
         added++;
     });
     if (!added) return 0;

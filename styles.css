@@ -57,6 +57,15 @@
     }
     .dot { width: 12px; height: 12px; border-radius: 3px; flex-shrink: 0; }
     .circle-item .label { flex: 1; }
+    .circle-item .sub-ring-ctl {
+        display: inline-flex; align-items: center; gap: 2px; flex: 0 0 auto;
+        font-size: 11px; color: #6b7280; white-space: nowrap;
+    }
+    .circle-item .sub-ring-ctl input {
+        width: 42px; height: 24px; padding: 0 2px; margin: 0;
+        font-size: 12px; text-align: center;
+    }
+    .circle-item .sub-ring-ctl input:disabled { color: #9ca3af; background: #f9fafb; }
     .circle-item button { margin: 0; height: 24px; padding: 0 8px; font-size: 12px; }
     .poi-item {
         padding: 6px 8px; border: 1px solid #e5e7eb; border-radius: 6px;
@@ -202,6 +211,7 @@
         textarea { min-height: 40px; }
         #panel input[type=checkbox] { width: 22px !important; height: 22px !important; }
         .circle-item button, #progBar button, .retry-btn, .min-chip { height: 32px; }
+        .circle-item .sub-ring-ctl input { width: 48px; height: 32px; }
         .h1-rekey, .h1-dismiss { height: 40px; }
         .min-chip { padding: 0 12px; font-size: 13px; }
         .chip { padding: 8px 12px; }

@@ -544,6 +544,10 @@ var TP_STATION_RADIUS_MIN = 120;
  *    边界站（剩余 1~2 分钟）的 120m 下限会差这几十米，酒店/小区常在圈外。 */
 var TP_TARGET_GRACE_SEC = 30;
 var TP_STATION_RADIUS_PAD = 40;
+/* 子圈：复用一次实时圈计算的到站表，按更短目标时长重新截断站点、收窄步行盘。
+ * 纯 CPU、零高德请求；最多 8 条，够覆盖 10/20/…/50 这类常见组合，
+ * 避免用户把步长设成 1 分钟时画出几十条几何。 */
+var TP_SUB_RING_MAX = 8;
 var TP_GRID_CELL = 100;
 var TP_GRID_MAX_CELLS = 300000;
 /* 米↔度的近似换算（经纬度以度为单位）：纬向每度约 110540m，经向还要乘 cos(纬度)。 */
@@ -1566,6 +1570,59 @@ function tpProbeCachePut(cityKey, name, lng, lat, radius, stops) {
     };
     tpTrimByTime(tpProbeCache, TP_PROBE_CACHE_MAX, 't', 50);
     if (!tpSpeedLocalDepth) saveJson(TP_PROBE_CACHE_KEY, tpProbeCache);
+}
+
+/* 站点剩余步行盘半径：主圈与子圈共用，同一站、同一剩余时间必须给出同一半径 */
+function tpStationDiskRadius(remain, walkMs, stationRadius) {
+    return Math.min(stationRadius,
+        Math.max(TP_STATION_RADIUS_MIN, remain * walkMs / TP_DETOUR) + TP_STATION_RADIUS_PAD);
+}
+
+/* 子圈级别：step 分钟一条，必须严格小于主圈，最多 TP_SUB_RING_MAX 条 */
+function tpSubLevels(minutes, step) {
+    var out = [];
+    var s = Math.floor(Number(step));
+    if (!isFinite(s) || s < 1) return out;
+    for (var t = s; t < minutes && out.length < TP_SUB_RING_MAX; t += s) out.push(t);
+    return out;
+}
+
+/* 到站表 → 某目标时长的站点步行盘。arrivals 元素为 [lng, lat, 到达秒]。
+ * 与 finish() 的站点口径一致：超过目标 + 30s 的站不参与，剩余时间折成步行半径。
+ * 到站秒已含导航锚点、逐线速度与偏差系数，这里只截断，不再重新估算。 */
+function tpArrivalDisks(arrivals, targetSec, walkMs, stationRadius) {
+    var out = [];
+    if (!arrivals || !arrivals.length) return out;
+    for (var i = 0; i < arrivals.length; i++) {
+        var a = arrivals[i];
+        if (!a || a.length < 3) continue;
+        // 只认数值：JSON 里的 null 会被 Number(null) 变成 0，当成「起点零秒到站」画出一个假盘
+        if (typeof a[0] !== 'number' || typeof a[1] !== 'number' || typeof a[2] !== 'number') continue;
+        var lng = a[0], lat = a[1], arr = a[2];
+        if (!isFinite(lng) || !isFinite(lat) || !isFinite(arr)) continue;
+        if (arr > targetSec + TP_TARGET_GRACE_SEC) continue;
+        out.push({
+            lng: lng, lat: lat, arrival: arr,
+            radius: tpStationDiskRadius(Math.max(0, targetSec - arr), walkMs, stationRadius)
+        });
+    }
+    return out;
+}
+
+/* 子圈几何（纯 CPU，零高德调用）：复用主圈的到站表，对每个更短的目标时长
+ * 重新截断站点、按剩余时间收窄步行盘，再走与主圈相同的栅格化。
+ * 所有级别共用同一批 arrival，几何随目标时长单调收窄（栅格化/平滑后边界有几十米级抖动）。 */
+function tpSubRings(origin, arrivals, levels, walkMs, stationRadius) {
+    var out = [];
+    if (!origin || !levels || !levels.length) return out;
+    levels.forEach(function (min) {
+        var targetSec = min * 60;
+        var st = tpArrivalDisks(arrivals, targetSec, walkMs, stationRadius);
+        // 没有站点时仍要画起点步行盘：短圈可能只靠走路，不能因为 st 为空就整级丢掉
+        var polys = tpIsochronePolygons(origin, targetSec * walkMs / TP_DETOUR, st);
+        if (polys && polys.length) out.push({ min: min, polygons: polys });
+    });
+    return out;
 }
 
 /* ---------- 几何：可达站步行盘栅格化后 marching squares 合并 ----------
