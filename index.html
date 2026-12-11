@@ -134,9 +134,11 @@
                 <div class="intersect-bar">
                     <label><input type="checkbox" id="onlyIntersect"> 只显示所选圈的交集</label>
                     <label><input type="checkbox" id="onlyDiff" title="每个勾选圈中不属于其它任何勾选圈的区域，按各圈颜色显示（需至少勾选 2 个圈）"> 只显示各圈独有部分</label>
+                    <label><input type="checkbox" id="onlyDiffCore" title="每个勾选圈中不属于所有勾选圈公共交集的部分，按各圈颜色显示（需至少勾选 2 个圈）"> 只显示各圈去掉公共交集的部分</label>
                     <button id="exportIntersectBtn" class="ghost" style="height:24px;font-size:12px">导出交集 GeoJSON</button>
                     <span id="intersectInfo"></span>
                     <span id="diffInfo"></span>
+                    <span id="coreDiffInfo"></span>
                 </div>
                 <div class="row" style="margin-top:8px">
                     <select id="coord" style="flex:0 0 110px">

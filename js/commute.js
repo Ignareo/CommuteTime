@@ -261,11 +261,13 @@ function pointInMP(pt, mp) {
 // 当前地图实际显示的区域：交集和差集取并（两开关可同时开拼出完整 Venn）
 function inShownRegion(lnglat) {
     var useI = intersectOnly && !!intersectGeom;
-    var useD = diffOnly && diffParts.length > 0;
-    if (!useI && !useD) return true;
+    var useE = diffOnly && minusLayers.exclusive.parts.length > 0;
+    var useC = diffCoreOnly && minusLayers.core.parts.length > 0;
+    if (!useI && !useE && !useC) return true;
     var pt = [lnglat.lng, lnglat.lat];
     if (useI && pointInMP(pt, intersectGeom)) return true;
-    if (useD && diffParts.some(function (p) { return pointInMP(pt, p.geom); })) return true;
+    if (useE && minusLayers.exclusive.parts.some(function (p) { return pointInMP(pt, p.geom); })) return true;
+    if (useC && minusLayers.core.parts.some(function (p) { return pointInMP(pt, p.geom); })) return true;
     return false;
 }
 

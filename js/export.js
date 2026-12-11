@@ -110,6 +110,7 @@ function buildState() {
         circleSeq: circleSeq,
         intersectOnly: intersectOnly,
         diffOnly: diffOnly,
+        diffCoreOnly: diffCoreOnly,
         walkSpeed: currentWalkSpeed(),
         rideSpeed: currentRideSpeed(),
         companies: companyList().map(function (c) {
@@ -168,7 +169,7 @@ function applyState(state, merge) {
     // 只接受当前 v4 结构；老 A/B 格式与 v-less 包不再迁移，避免无签名圈悄悄排进异步队列
     if (!isUsableState(state)) return res;
     // 交集/差集开关先恢复：圈是异步加载的，每个圈加载完 afterCirclesChanged 都会重算
-    var prevIntersect = intersectOnly, prevDiff = diffOnly;
+    var prevIntersect = intersectOnly, prevDiff = diffOnly, prevDiffCore = diffCoreOnly;
     if (state.intersectOnly !== undefined) {
         intersectOnly = !!state.intersectOnly;
         document.getElementById('onlyIntersect').checked = intersectOnly;
@@ -177,7 +178,12 @@ function applyState(state, merge) {
         diffOnly = !!state.diffOnly;
         document.getElementById('onlyDiff').checked = diffOnly;
     }
-    var switchesChanged = (intersectOnly !== prevIntersect) || (diffOnly !== prevDiff);
+    if (state.diffCoreOnly !== undefined) {
+        diffCoreOnly = !!state.diffCoreOnly;
+        document.getElementById('onlyDiffCore').checked = diffCoreOnly;
+    }
+    var switchesChanged = (intersectOnly !== prevIntersect) || (diffOnly !== prevDiff) ||
+        (diffCoreOnly !== prevDiffCore);
 
     // 起点：merge 时按坐标（5 位小数）匹配已有起点并复用其 id，否则新建并建立 包内id→新id 映射
     var idMap = {}, lastAdded = null;

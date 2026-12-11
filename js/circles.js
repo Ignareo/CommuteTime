@@ -1049,7 +1049,7 @@ function renderHoleAreaLabels() {
     var info = document.getElementById('holeAreaInfo');
     if (!showHoleAreas) { if (info) info.textContent = ''; return; }
     if (regionsActive()) {
-        if (info) info.textContent = '交集/独有部分模式下不显示孔洞';
+        if (info) info.textContent = '交集/差集模式下不显示孔洞';
         return;
     }
     var sels = circles.filter(function (c) {
@@ -1182,8 +1182,10 @@ function renderCircleList() {
 }
 
 function regionsActive() {
-    // 任一独占显示生效（开关开且有结果）：原圈隐藏，只显示交集/独有部分层
-    return (intersectOnly && !!intersectGeom) || (diffOnly && diffParts.length > 0);
+    // 任一独占显示生效（开关开且有结果）：原圈隐藏，只显示交集/独有/去公共交集层
+    return (intersectOnly && !!intersectGeom) ||
+        (diffOnly && minusLayers.exclusive.parts.length > 0) ||
+        (diffCoreOnly && minusLayers.core.parts.length > 0);
 }
 
 function applyCircleVisibility(c) {
@@ -1197,7 +1199,12 @@ function applyCircleVisibility(c) {
 function applyAllVisibility() {
     circles.forEach(applyCircleVisibility);
     intersectOverlays.forEach(function (o) { (intersectOnly && intersectGeom) ? o.show() : o.hide(); });
-    diffOverlays.forEach(function (o) { (diffOnly && diffParts.length) ? o.show() : o.hide(); });
+    minusLayers.exclusive.overlays.forEach(function (o) {
+        (diffOnly && minusLayers.exclusive.parts.length) ? o.show() : o.hide();
+    });
+    minusLayers.core.overlays.forEach(function (o) {
+        (diffCoreOnly && minusLayers.core.parts.length) ? o.show() : o.hide();
+    });
     renderHoleAreaLabels();
 }
 
@@ -1424,34 +1431,48 @@ function computeCheckedIntersection() {
     return { geom: acc, reason: null };
 }
 
-function clearDiffOverlays() {
-    diffOverlays.forEach(function (o) { o.setMap(null); });
-    diffOverlays = [];
-    diffParts = [];
-    document.getElementById('diffInfo').textContent = '';
+function clearMinusLayer(mode) {
+    var L = minusLayers[mode];
+    L.overlays.forEach(function (o) { o.setMap(null); });
+    L.overlays = [];
+    L.parts = [];
+    document.getElementById(L.infoId).textContent = '';
 }
 
-// 每圈独有部分：本圈有、其它任何勾选圈都没有。2 个圈时即原来的对称差集
-// （A−B、B−A），N 个圈时逐圈减去其它圈的并集。
+// 两种「去掉重叠」口径的结果，parts 为 [{circle, geom}]，按勾选顺序：
+//   exclusive —— 本圈有、其它任何勾选圈都没有（2 个圈时即原对称差集 A−B、B−A）
+//   core      —— 本圈减去所有勾选圈的公共交集（各圈都有的那部分不显示）
 // 圈数不足 2 时返回 {parts:[], reason:'need2'}（调用方只提示，不断开关勾选）。
-function computeCheckedExclusive() {
+function computeCheckedMinus(mode) {
     var sels = checkedCircles();
     if (sels.length < 2) return { parts: [], reason: 'need2', sels: sels };
     if (typeof polygonClipping === 'undefined') return { parts: [], reason: 'nolib', sels: sels };
     var stats = { ringsIn: 0, ringsDropped: 0, polysDropped: 0, ptsDropped: 0 };
     var mps = sels.map(function (c) { return cleanMP(toClosedMP(c.polygons), stats); });
-    // 任一圈几何不可用就整体放弃，避免把「没参与裁剪的整圈」当成独有部分
+    // 任一圈几何不可用就整体放弃，避免把「没参与裁剪的整圈」当成结果
     if (!mps.every(function (m) { return m && m.length; })) {
         return { parts: [], reason: 'empty', sels: sels };
     }
+    var core = null;
+    if (mode === 'core') {
+        core = mps[0];
+        for (var k = 1; k < mps.length && core && core.length; k++) {
+            core = cleanMP(polygonClipping.intersection(core, mps[k]), stats);
+        }
+        // 交集为空＝没有公共区域，此时每圈原样显示（下面 cut 为空即不减）
+    }
     var parts = [];
     for (var i = 0; i < sels.length; i++) {
-        var others = null;
-        for (var j = 0; j < sels.length; j++) {
-            if (i === j) continue;
-            others = others ? cleanMP(polygonClipping.union(others, mps[j]), stats) : mps[j];
+        var cut = null;
+        if (mode === 'core') {
+            cut = core && core.length ? core : null;
+        } else {
+            for (var j = 0; j < sels.length; j++) {
+                if (i === j) continue;
+                cut = cut ? cleanMP(polygonClipping.union(cut, mps[j]), stats) : mps[j];
+            }
         }
-        var geom = cleanMP(polygonClipping.difference(mps[i], others), stats);
+        var geom = cut ? cleanMP(polygonClipping.difference(mps[i], cut), stats) : mps[i];
         if (geom && geom.length) parts.push({ circle: sels[i], geom: geom });
     }
     if (stats.ringsDropped || stats.polysDropped || stats.ptsDropped) {
@@ -1468,15 +1489,18 @@ function shortCircle(c) {
     return nm + MODE_LABEL[c.mode] + c.minutes + '′';
 }
 
-// 统一刷新交集与差集显示：两开关可同时开（交集灰色、差集各自圈色，可拼出完整 Venn）。
+// 统一刷新交集与差集显示：开关可同时开（交集灰色、两种差集各自圈色，可拼出完整 Venn）。
 function refreshRegions() {
     clearIntersectOverlays();
-    clearDiffOverlays();
-    var needLib = (intersectOnly && checkedCircles().length) || (diffOnly && checkedCircles().length >= 2);
+    clearMinusLayer('exclusive');
+    clearMinusLayer('core');
+    var needLib = (intersectOnly && checkedCircles().length) ||
+        ((diffOnly || diffCoreOnly) && checkedCircles().length >= 2);
     if (needLib && typeof polygonClipping === 'undefined') {
         toast('交集库加载失败，请检查网络后刷新（cdn.jsdelivr.net）');
         if (intersectOnly) document.getElementById('intersectInfo').textContent = '交集库未加载';
         if (diffOnly) document.getElementById('diffInfo').textContent = '交集库未加载';
+        if (diffCoreOnly) document.getElementById('coreDiffInfo').textContent = '交集库未加载';
         applyAllVisibility();
         renderPoiList();
         return;
@@ -1485,9 +1509,12 @@ function refreshRegions() {
         refreshIntersectPart();
     }
     if (diffOnly) {
-        refreshDiffPart();
+        refreshMinusPart('exclusive');
     }
-    var shown = intersectOverlays.concat(diffOverlays);
+    if (diffCoreOnly) {
+        refreshMinusPart('core');
+    }
+    var shown = intersectOverlays.concat(minusLayers.exclusive.overlays, minusLayers.core.overlays);
     if (shown.length && regionsActive()) {
         try { map.setFitView(shown, false, fitAvoid()); } catch (e) { /* ignore */ }
     }
@@ -1541,50 +1568,55 @@ function refreshIntersectPart() {
     }
 }
 
-function refreshDiffPart() {
+function refreshMinusPart(mode) {
+    var L = minusLayers[mode];
+    var info = document.getElementById(L.infoId);
+    var what = mode === 'core' ? '去掉公共交集' : '独有部分';
     var sels = checkedCircles();
-    var info = document.getElementById('diffInfo');
     if (sels.length < 2) {
-        info.textContent = '独有部分需勾选至少 2 个已加载的圈（当前 ' + sels.length + ' 个），开关已保留';
+        info.textContent = what + '需勾选至少 2 个已加载的圈（当前 ' + sels.length + ' 个），开关已保留';
         return;
     }
     var res;
     try {
-        res = computeCheckedExclusive();
+        res = computeCheckedMinus(mode);
     } catch (e) {
         console.error('[diff] clip throw', e, intersectStats(sels));
-        info.textContent = '独有部分计算失败：' + (e && e.message ? e.message : e);
+        info.textContent = what + '计算失败：' + (e && e.message ? e.message : e);
         return;
     }
     if (!res.parts.length) {
-        info.textContent = '各圈没有独有区域（完全重合或数据异常）';
+        info.textContent = mode === 'core'
+            ? '各圈没有可显示的部分（完全重合或数据异常）'
+            : '各圈没有独有区域（完全重合或数据异常）';
         return;
     }
     try {
-        diffParts = res.parts.map(function (p) {
-            renderDiffSide(p.geom, p.circle.color);
+        L.parts = res.parts.map(function (p) {
+            renderRegionSide(p.geom, p.circle.color, L.overlays);
             return {
                 id: p.circle.id, color: p.circle.color, geom: p.geom,
                 label: shortCircle(p.circle),
                 area: fmtArea(circleAreaM2({ polygons: p.geom, companyId: p.circle.companyId }))
             };
         });
-        info.innerHTML = '各圈独有部分：<br>' + diffParts.map(function (p) {
-            return escapeHtml(p.label) + '：' + (p.area || '0m²');
-        }).join('<br>');
+        info.innerHTML = (mode === 'core' ? '各圈去掉公共交集：<br>' : '各圈独有部分：<br>') +
+            L.parts.map(function (p) {
+                return escapeHtml(p.label) + '：' + (p.area || '0m²');
+            }).join('<br>');
     } catch (e) {
         console.error('[diff] render throw', e);
-        clearDiffOverlays();
-        info.textContent = '独有部分绘制失败：' + (e && e.message ? e.message : e);
+        clearMinusLayer(mode);
+        info.textContent = what + '绘制失败：' + (e && e.message ? e.message : e);
     }
 }
 
-function renderDiffSide(geom, color) {
+function renderRegionSide(geom, color, arr) {
     (geom || []).forEach(function (poly) {
         var p = new AMap.Polygon({
             path: poly,
             fillColor: color,
-            fillOpacity: 0.3,
+            fillOpacity: CIRCLE_FILL_OPACITY,   // 与原圈完全一致，只是换成该圈自身颜色
             strokeColor: color,
             strokeOpacity: 1,
             strokeWeight: 2,
@@ -1592,7 +1624,7 @@ function renderDiffSide(geom, color) {
             bubble: true
         });
         p.setMap(map);
-        diffOverlays.push(p);
+        arr.push(p);
     });
 }
 

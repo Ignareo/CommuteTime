@@ -225,11 +225,16 @@ var infoWindow = null;
 var intersectOnly = false;
 var intersectOverlays = [];
 var intersectGeom = null;  // MultiPolygon coordinates in GCJ02
-/* 差集状态：每个勾选圈去掉其它勾选圈后的独有区域（至少 2 个圈；
- * 圈数不足时不渲染也不自动取消勾选） */
+/* 两种「去掉重叠」口径的图层状态，均按各圈颜色单独绘制（需至少 2 个勾选圈；
+ * 圈数不足时不渲染也不自动取消勾选）：
+ *   exclusive —— 每圈独有：本圈减去其它勾选圈的并集（2 个圈时即对称差集）
+ *   core      —— 去掉公共交集：每圈减去所有勾选圈的交集 */
 var diffOnly = false;
-var diffOverlays = [];
-var diffParts = [];    // [{id,label,color,geom,area}] 各圈独有部分，按勾选顺序
+var diffCoreOnly = false;
+var minusLayers = {
+    exclusive: { parts: [], overlays: [], infoId: 'diffInfo' },
+    core: { parts: [], overlays: [], infoId: 'coreDiffInfo' }
+};
 /* 附近车站线路状态：结果含 markers/polylines，仅内存，随查询或起点删除清空 */
 var stationRunning = false;
 var stationCtrl = null;
@@ -704,6 +709,11 @@ function initApp() {
     };
     document.getElementById('onlyDiff').onchange = function () {
         diffOnly = this.checked;
+        refreshRegions();
+        saveState();
+    };
+    document.getElementById('onlyDiffCore').onchange = function () {
+        diffCoreOnly = this.checked;
         refreshRegions();
         saveState();
     };
