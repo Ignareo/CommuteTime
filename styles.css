@@ -141,7 +141,8 @@
     }
     .probe-sys { margin-top: 1px; font-size: 10px; color: #9ca3af; }
     .probe-actions { display: flex; gap: 6px; margin-top: 8px; }
-    .probe-actions button { height: 26px; padding: 0 10px; margin: 0; font-size: 12px; }
+    .probe-actions button { height: 26px; padding: 0 10px; margin: 0; font-size: 12px; flex: 0 0 auto; }
+    .probe-actions .copy { background: #d97706; }
     .probe-list {
         margin-top: 9px; padding-top: 7px; border-top: 1px solid #f3f4f6;
         max-height: 170px; overflow-y: auto; font-size: 12px;
