@@ -727,7 +727,9 @@ function addPolygonOverlay(circle, rings) {
         strokeColor: circle.color,
         strokeOpacity: 0.9,
         strokeWeight: 2,
-        zIndex: 50
+        zIndex: 50,
+        // 圈只做显示：不设 bubble 会吞掉落在圈内的点击/右键，地图收不到事件
+        bubble: true
     });
     polygon.setMap(map);
     if (circle.visible === false || regionsActive()) polygon.hide();
@@ -1513,7 +1515,8 @@ function refreshIntersectPart() {
                 strokeOpacity: 1,
                 strokeWeight: 2,
                 strokeStyle: 'dashed',
-                zIndex: 80
+                zIndex: 80,
+                bubble: true
             });
             p.setMap(map);
             intersectOverlays.push(p);
@@ -1573,7 +1576,8 @@ function renderDiffSide(geom, color) {
             strokeColor: color,
             strokeOpacity: 1,
             strokeWeight: 2,
-            zIndex: 79
+            zIndex: 79,
+            bubble: true
         });
         p.setMap(map);
         diffOverlays.push(p);

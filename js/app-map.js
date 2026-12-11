@@ -375,6 +375,247 @@ function promptAddOrigin(lnglat) {
     okBtn.focus();
 }
 
+/* ============ 右键临时坐标点：坐标 + 各勾选圈起点到此处的公交/地铁耗时 ============
+ * 只在地图上放一个临时点和一张浮窗，不写存档、不建圈：点地图别处、右键换点或「关闭」即移除。
+ * 查询仍走高德统一封装 amapRequest（全局 3 次/秒令牌桶 + QPS 退避重试），勾选多少个圈
+ * 都只是排队；同一「起点 + 出发时段」的多个圈共用一次请求，圈自己的时长只用来判断
+ * 圈内/超出几分钟。没有勾选的圈时一次请求也不发。 */
+var probeIW = null;
+var probeState = null;   // {token, marker}
+var probeCache = {};     // 同「起点 + 时段 + 目标点」只查一次：反复右键同一处不再花配额
+
+function clearRightClickProbe() {
+    if (!probeState) return;
+    probeState.token = null;   // 作废在飞回调：结果不再写进已关闭的弹窗
+    if (probeState.marker) probeState.marker.setMap(null);
+    if (probeIW) probeIW.close();
+    probeState = null;
+}
+
+/* 勾选的圈按「起点 + 出发时段」分组：时段快照不同的圈（早高峰/平峰）必须分别查，
+ * 只是时长不同的圈共用一次查询。 */
+function probeGroups() {
+    var groups = [], seen = {};
+    circles.forEach(function (c) {
+        if (c.visible === false) return;
+        var comp = companies[c.companyId];
+        if (!comp || !comp.lnglat) return;
+        var bucket = c.departBucket || '';
+        var pin = c.departPin || '';
+        var tag = bucket ? tpDepartTag(bucket, pin) : 'now';
+        var key = comp.id + '|' + (comp.city || cityName || '') + '|' + tag;
+        var g = seen[key];
+        if (!g) {
+            g = {
+                comp: comp, bucket: bucket, pin: pin,
+                city: comp.city || cityName || '全国', circles: []
+            };
+            seen[key] = g;
+            groups.push(g);
+        }
+        g.circles.push(c);
+    });
+    return groups;
+}
+
+/* 圈标签：mins 为空时只列时长（结果还没出来/查询失败），否则标出圈内或超出几分钟 */
+function probeChips(g, mins) {
+    return g.circles.map(function (c) {
+        var txt = c.minutes + '′';
+        if (mins == null) return '<span>' + txt + '</span>';
+        var over = mins - c.minutes;
+        return '<span class="' + (over > 0 ? 'over' : 'ok') + '">' + txt +
+            (over > 0 ? ' 超 ' + over + '′' : ' ✓') + '</span>';
+    }).join(' · ');
+}
+
+/* 查询记忆键：起点坐标 + 时段片段 + 目标点（约 10m 网格），同键不再重复请求 */
+function probeCacheKey(g, point, tag) {
+    return (g.city || '') + '|' + g.comp.lnglat.lng.toFixed(4) + ',' + g.comp.lnglat.lat.toFixed(4) + '|' +
+        tag + '|' + point.lng.toFixed(4) + ',' + point.lat.toFixed(4);
+}
+
+function probeApply(row, res) {
+    var g = row.g;
+    if (!res || !isFinite(res.mins)) {
+        row.val.textContent = (res && res.none) ? '无公交/地铁方案' : '查询失败';
+        row.val.className = 'probe-val probe-fail';
+        row.sub.innerHTML = '圈：' + probeChips(g, null);
+        return;
+    }
+    row.val.className = 'probe-val';
+    if (res.walk) {
+        // 离起点太近时 Transfer 给不出方案，改报步行时间，圈内/超出仍按同一套判断
+        row.val.innerHTML = '<span class="badge ' + badgeClass(res.mins) + '">步行 ' + res.mins + '′</span>';
+        row.sub.innerHTML = '无公交/地铁方案 · 圈：' + probeChips(g, res.mins);
+        return;
+    }
+    row.val.innerHTML = '<span class="badge ' + badgeClass(res.mins) + '">' + res.mins + '′</span>';
+    row.sub.innerHTML = '换乘 ' + res.transfers + ' 次 · 圈：' + probeChips(g, res.mins);
+}
+
+/* 高德一次返回多套换乘方案（换乘次数/线路组合不同），不保证第 0 个最快，
+ * 一律按总耗时取最小，避免把更慢的方案当成答案。 */
+function probeFastestPlan(plans) {
+    var best = null, bestSec = Infinity;
+    (plans || []).forEach(function (p) {
+        var sec = Number(p && p.time);
+        if (!isFinite(sec) || sec <= 0) return;
+        if (sec < bestSec) { bestSec = sec; best = p; }
+    });
+    return best || (plans && plans[0]) || null;
+}
+
+function probeRemember(key, res) {
+    if (Object.keys(probeCache).length > 120) probeCache = {};
+    probeCache[key] = res;
+}
+
+/* 记住结果（失败不记，下次右键可重试）并渲染；弹窗已关/已换点时只记不画 */
+function probeFinish(row, ck, token, res) {
+    if (!res.err) probeRemember(ck, res);
+    if (!probeState || probeState.token !== token) return;
+    probeApply(row, res);
+}
+
+/* 离起点太近时 Transfer 常给不出方案（「无公交/地铁方案」），此时改查步行。
+ * 步行时间与出发时段无关，用单独的记忆键：换时段右键同一处也能复用，不额外花配额。 */
+function probeWalkFallback(row, point, token, ck) {
+    var g = row.g;
+    var wk = probeCacheKey(g, point, 'walk');
+    if (probeCache[wk]) { probeFinish(row, ck, token, probeCache[wk]); return; }
+    amapRequest('步行规划', {
+        run: function (cb) {
+            new AMap.Walking().search([g.comp.lnglat.lng, g.comp.lnglat.lat], [point.lng, point.lat], cb);
+        },
+        isSuccess: function (s, r) { return s === 'complete' && !!(r && r.routes && r.routes.length); },
+        onDone: function (status, result) {
+            if (status === 'success') {
+                var mins = Math.round(Number(result.routes[0].time) / 60);
+                if (isFinite(mins)) {
+                    var res = { mins: mins, walk: true };
+                    probeRemember(wk, res);
+                    probeFinish(row, ck, token, res);
+                    return;
+                }
+            }
+            if (status === 'empty') { probeFinish(row, ck, token, { none: true }); return; }
+            // 步行查询失败（配额/网络）：按无方案展示，但不写记忆，下次右键还能重试
+            if (!probeState || probeState.token !== token) return;
+            probeApply(row, { none: true });
+        }
+    });
+}
+
+function probeRun(row, point, token) {
+    var g = row.g;
+    var ck = probeCacheKey(g, point, g.pin ? tpDepartTag(g.bucket, g.pin) : 'now');
+    if (probeCache[ck]) { probeApply(row, probeCache[ck]); return; }   // 命中本页记忆：零请求
+    amapRequest('公交导航', {
+        run: function (cb) {
+            var ts = new AMap.Transfer({ city: g.city, policy: AMap.TransferPolicy.LEAST_TIME });
+            tpApplyLeaveAt(ts, g.pin, g.bucket);
+            ts.search([g.comp.lnglat.lng, g.comp.lnglat.lat], [point.lng, point.lat], cb);
+        },
+        isSuccess: function (s, r) { return s === 'complete' && !!(r && r.plans && r.plans.length); },
+        onDone: function (status, result) {
+            var plan = status === 'success' ? probeFastestPlan(result.plans) : null;
+            var mins = plan ? Math.round(Number(plan.time) / 60) : NaN;
+            if (isFinite(mins)) {
+                var segs = (plan.segments || []).filter(function (sg) { return sg.transit; });
+                probeFinish(row, ck, token, { mins: mins, transfers: Math.max(0, segs.length - 1) });
+                return;
+            }
+            // 无公交/地铁方案（多为离起点太近）→ 改查步行；真正的失败才报错
+            if (status === 'empty') { probeWalkFallback(row, point, token, ck); return; }
+            probeFinish(row, ck, token, { err: true });
+        }
+    });
+}
+
+function showRightClickProbe(lnglat) {
+    clearRightClickProbe();
+    closeOriginConfirm();          // 与左键确认层互斥，避免两张浮窗叠在一起
+    if (stationInfoWindow) stationInfoWindow.close();
+    mapTipHide();
+    var point = new AMap.LngLat(Number(lnglat.lng), Number(lnglat.lat));
+    if (!isFinite(point.lng) || !isFinite(point.lat)) return;
+    var token = {};
+    var marker = new AMap.CircleMarker({
+        center: point, radius: 6, zIndex: 320, bubble: true,
+        strokeColor: '#ffffff', strokeWeight: 2, strokeOpacity: 1,
+        fillColor: '#2563eb', fillOpacity: 1
+    });
+    marker.setMap(map);
+
+    var box = document.createElement('div');
+    box.className = 'probe-box';
+    box.innerHTML =
+        '<div class="probe-head"><b>此处坐标</b>' +
+        '<span class="probe-coord">' + point.lng.toFixed(6) + ', ' + point.lat.toFixed(6) + '</span></div>' +
+        '<div class="probe-sys">GCJ-02（高德坐标）</div>' +
+        '<div class="probe-actions">' +
+        '<button type="button" class="probe-ok" title="把此处设为新起点">设为起点</button>' +
+        '<button type="button" class="ghost probe-no">关闭</button></div>';
+
+    var groups = probeGroups();
+    var list = document.createElement('div');
+    list.className = groups.length ? 'probe-list' : 'probe-list probe-empty';
+    if (!groups.length) {
+        var hasVisible = circles.some(function (c) { return c.visible !== false; });
+        list.textContent = hasVisible ? '勾选的等时圈没有可用的起点'
+            : (circles.length ? '勾选要对比的等时圈，即可查看各起点到这里的公交/地铁耗时'
+                : '添加并勾选等时圈后，可在此对比各起点到这里的公交/地铁耗时');
+    }
+    var rows = groups.map(function (g) {
+        var item = document.createElement('div');
+        item.className = 'probe-item';
+        var row = document.createElement('div');
+        row.className = 'probe-row';
+        var dot = document.createElement('span');
+        dot.className = 'probe-dot';
+        dot.style.background = g.circles[0].color;
+        var name = document.createElement('span');
+        name.className = 'probe-name';
+        name.textContent = g.comp.name;
+        var val = document.createElement('span');
+        val.className = 'probe-val';
+        val.textContent = '查询中…';
+        row.appendChild(dot);
+        row.appendChild(name);
+        row.appendChild(val);
+        var sub = document.createElement('div');
+        sub.className = 'probe-sub';
+        sub.innerHTML = '圈：' + probeChips(g, null);
+        item.appendChild(row);
+        item.appendChild(sub);
+        list.appendChild(item);
+        return { g: g, val: val, sub: sub };
+    });
+    box.appendChild(list);
+    // 浮窗内的点击不再冒泡到地图：否则点「设为起点」/「关闭」会顺带触发左键建点确认层
+    box.addEventListener('click', function (e) { e.stopPropagation(); });
+    box.addEventListener('mousedown', function (e) { e.stopPropagation(); });
+
+    box.querySelector('.probe-ok').onclick = function () {
+        var name = nextDefaultOriginName();
+        clearRightClickProbe();
+        addCompany(point, name);
+        toast('已把此处设为起点「' + name + '」');
+    };
+    box.querySelector('.probe-no').onclick = clearRightClickProbe;
+
+    if (!probeIW) {
+        probeIW = new AMap.InfoWindow({
+            isCustom: true, offset: new AMap.Pixel(0, -12), closeWhenClickMap: false
+        });
+    }
+    probeIW.setContent(box);
+    probeIW.open(map, point);
+    probeState = { token: token, marker: marker };
+    rows.forEach(function (r) { probeRun(r, point, token); });
+}
+
 function initApp() {
     map = new AMap.Map('container', {
         center: MAP_CENTER,
@@ -383,8 +624,16 @@ function initApp() {
     });
     // 两段式建点：单击先弹确认层，避免拖拽/误触直接建起点
     map.on('click', function (e) {
+        clearRightClickProbe();   // 点别处即移除右键临时坐标点
         promptAddOrigin(e.lnglat);
     });
+    // 右键：临时坐标点 + 各勾选圈起点到此处的公交/地铁耗时
+    map.on('rightclick', function (e) {
+        showRightClickProbe(e.lnglat);
+    });
+    // 右键同时会弹出浏览器菜单盖住浮窗：只在地图容器内禁掉，页面其它区域不受影响
+    var mapEl = document.getElementById('container');
+    if (mapEl) mapEl.addEventListener('contextmenu', function (e) { e.preventDefault(); });
     map.on('movestart', mapTipHide);
     map.on('zoomstart', mapTipHide);
 

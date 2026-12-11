@@ -127,6 +127,35 @@
         box-shadow: 0 1px 4px rgba(0,0,0,.25); pointer-events: none;
     }
     .hole-label .dot { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; }
+    /* 右键临时坐标点：浮窗在 InfoWindow 里自绘（isCustom），与面板同一套圆角/阴影 */
+    .probe-box {
+        width: 262px; padding: 10px 11px; background: #fff; border: 1px solid #e5e7eb;
+        border-radius: 10px; box-shadow: 0 6px 22px rgba(17,24,39,.18);
+        font-size: 13px; color: #111827;
+    }
+    .probe-head { display: flex; align-items: baseline; gap: 8px; }
+    .probe-head b { flex: 0 0 auto; font-size: 13px; }
+    .probe-coord {
+        margin-left: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px; color: #4b5563; white-space: nowrap;
+    }
+    .probe-sys { margin-top: 1px; font-size: 10px; color: #9ca3af; }
+    .probe-actions { display: flex; gap: 6px; margin-top: 8px; }
+    .probe-actions button { height: 26px; padding: 0 10px; margin: 0; font-size: 12px; }
+    .probe-list {
+        margin-top: 9px; padding-top: 7px; border-top: 1px solid #f3f4f6;
+        max-height: 170px; overflow-y: auto; font-size: 12px;
+    }
+    .probe-list.probe-empty { color: #6b7280; line-height: 1.6; }
+    .probe-item + .probe-item { margin-top: 6px; }
+    .probe-row { display: flex; align-items: center; gap: 6px; line-height: 1.6; }
+    .probe-dot { width: 8px; height: 8px; border-radius: 2px; flex: 0 0 auto; }
+    .probe-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .probe-val { flex: 0 0 auto; font-size: 12px; color: #6b7280; }
+    .probe-val.probe-fail { color: #dc2626; }
+    .probe-sub { margin-left: 14px; font-size: 11px; color: #6b7280; line-height: 1.55; }
+    .probe-sub .ok { color: #059669; }
+    .probe-sub .over { color: #dc2626; }
     #intersectInfo { font-size: 12px; color: #6b7280; }
     #diffInfo { font-size: 12px; color: #6b7280; }
     button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible,
@@ -212,6 +241,7 @@
         #panel input[type=checkbox] { width: 22px !important; height: 22px !important; }
         .circle-item button, #progBar button, .retry-btn, .min-chip { height: 32px; }
         .circle-item .sub-ring-ctl input { width: 48px; height: 32px; }
+        .probe-actions button { height: 36px; }
         .h1-rekey, .h1-dismiss { height: 40px; }
         .min-chip { padding: 0 12px; font-size: 13px; }
         .chip { padding: 8px 12px; }
