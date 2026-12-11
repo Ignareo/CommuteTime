@@ -1049,7 +1049,7 @@ function renderHoleAreaLabels() {
     var info = document.getElementById('holeAreaInfo');
     if (!showHoleAreas) { if (info) info.textContent = ''; return; }
     if (regionsActive()) {
-        if (info) info.textContent = '交集/差集模式下不显示孔洞';
+        if (info) info.textContent = '交集/独有部分模式下不显示孔洞';
         return;
     }
     var sels = circles.filter(function (c) {
@@ -1182,8 +1182,8 @@ function renderCircleList() {
 }
 
 function regionsActive() {
-    // 任一独占显示生效（开关开且有结果）：原圈隐藏，只显示交集/差集层
-    return (intersectOnly && !!intersectGeom) || (diffOnly && !!(diffGeomA || diffGeomB));
+    // 任一独占显示生效（开关开且有结果）：原圈隐藏，只显示交集/独有部分层
+    return (intersectOnly && !!intersectGeom) || (diffOnly && diffParts.length > 0);
 }
 
 function applyCircleVisibility(c) {
@@ -1197,7 +1197,7 @@ function applyCircleVisibility(c) {
 function applyAllVisibility() {
     circles.forEach(applyCircleVisibility);
     intersectOverlays.forEach(function (o) { (intersectOnly && intersectGeom) ? o.show() : o.hide(); });
-    diffOverlays.forEach(function (o) { (diffOnly && (diffGeomA || diffGeomB)) ? o.show() : o.hide(); });
+    diffOverlays.forEach(function (o) { (diffOnly && diffParts.length) ? o.show() : o.hide(); });
     renderHoleAreaLabels();
 }
 
@@ -1427,28 +1427,38 @@ function computeCheckedIntersection() {
 function clearDiffOverlays() {
     diffOverlays.forEach(function (o) { o.setMap(null); });
     diffOverlays = [];
-    diffGeomA = null;
-    diffGeomB = null;
+    diffParts = [];
     document.getElementById('diffInfo').textContent = '';
 }
 
-// 计算刚好2个勾选圈的对称差集：a = A有B无（A色），b = B有A无（B色）。
-// 圈数不是2时返回 {reason:'need2'}（调用方只提示，不断开关勾选）。
-function computeCheckedDifference() {
+// 每圈独有部分：本圈有、其它任何勾选圈都没有。2 个圈时即原来的对称差集
+// （A−B、B−A），N 个圈时逐圈减去其它圈的并集。
+// 圈数不足 2 时返回 {parts:[], reason:'need2'}（调用方只提示，不断开关勾选）。
+function computeCheckedExclusive() {
     var sels = checkedCircles();
-    if (sels.length !== 2) return { a: null, b: null, reason: 'need2', sels: sels };
-    if (typeof polygonClipping === 'undefined') return { a: null, b: null, reason: 'nolib', sels: sels };
+    if (sels.length < 2) return { parts: [], reason: 'need2', sels: sels };
+    if (typeof polygonClipping === 'undefined') return { parts: [], reason: 'nolib', sels: sels };
     var stats = { ringsIn: 0, ringsDropped: 0, polysDropped: 0, ptsDropped: 0 };
-    var A = cleanMP(toClosedMP(sels[0].polygons), stats);
-    var B = cleanMP(toClosedMP(sels[1].polygons), stats);
-    if (!A || !B) return { a: null, b: null, reason: 'empty', sels: sels };
-    var a = cleanMP(polygonClipping.difference(A, B), stats);
-    var b = cleanMP(polygonClipping.difference(B, A), stats);
+    var mps = sels.map(function (c) { return cleanMP(toClosedMP(c.polygons), stats); });
+    // 任一圈几何不可用就整体放弃，避免把「没参与裁剪的整圈」当成独有部分
+    if (!mps.every(function (m) { return m && m.length; })) {
+        return { parts: [], reason: 'empty', sels: sels };
+    }
+    var parts = [];
+    for (var i = 0; i < sels.length; i++) {
+        var others = null;
+        for (var j = 0; j < sels.length; j++) {
+            if (i === j) continue;
+            others = others ? cleanMP(polygonClipping.union(others, mps[j]), stats) : mps[j];
+        }
+        var geom = cleanMP(polygonClipping.difference(mps[i], others), stats);
+        if (geom && geom.length) parts.push({ circle: sels[i], geom: geom });
+    }
     if (stats.ringsDropped || stats.polysDropped || stats.ptsDropped) {
         console.warn('[diff] sanitize dropped', stats, intersectStats(sels));
     }
-    if (!a && !b) return { a: null, b: null, reason: 'empty', sels: sels };
-    return { a: a, b: b, reason: null, sels: sels };
+    if (!parts.length) return { parts: [], reason: 'empty', sels: sels };
+    return { parts: parts, reason: null, sels: sels };
 }
 
 function shortCircle(c) {
@@ -1462,7 +1472,7 @@ function shortCircle(c) {
 function refreshRegions() {
     clearIntersectOverlays();
     clearDiffOverlays();
-    var needLib = (intersectOnly && checkedCircles().length) || (diffOnly && checkedCircles().length === 2);
+    var needLib = (intersectOnly && checkedCircles().length) || (diffOnly && checkedCircles().length >= 2);
     if (needLib && typeof polygonClipping === 'undefined') {
         toast('交集库加载失败，请检查网络后刷新（cdn.jsdelivr.net）');
         if (intersectOnly) document.getElementById('intersectInfo').textContent = '交集库未加载';
@@ -1533,37 +1543,39 @@ function refreshIntersectPart() {
 
 function refreshDiffPart() {
     var sels = checkedCircles();
-    if (sels.length !== 2) {
-        document.getElementById('diffInfo').textContent =
-            '差集需刚好勾选2个已加载的圈（当前' + sels.length + '个），开关已保留';
+    var info = document.getElementById('diffInfo');
+    if (sels.length < 2) {
+        info.textContent = '独有部分需勾选至少 2 个已加载的圈（当前 ' + sels.length + ' 个），开关已保留';
         return;
     }
     var res;
     try {
-        res = computeCheckedDifference();
+        res = computeCheckedExclusive();
     } catch (e) {
         console.error('[diff] clip throw', e, intersectStats(sels));
-        document.getElementById('diffInfo').textContent = '差集计算失败：' + (e && e.message ? e.message : e);
+        info.textContent = '独有部分计算失败：' + (e && e.message ? e.message : e);
         return;
     }
-    if (!res.a && !res.b) {
-        document.getElementById('diffInfo').textContent = '两圈无差集区域（完全重合或数据异常）';
+    if (!res.parts.length) {
+        info.textContent = '各圈没有独有区域（完全重合或数据异常）';
         return;
     }
-    diffGeomA = res.a;
-    diffGeomB = res.b;
     try {
-        renderDiffSide(diffGeomA, res.sels[0].color);
-        renderDiffSide(diffGeomB, res.sels[1].color);
-        var aArea = fmtArea(circleAreaM2({ polygons: diffGeomA || [], companyId: res.sels[0].companyId }));
-        var bArea = fmtArea(circleAreaM2({ polygons: diffGeomB || [], companyId: res.sels[1].companyId }));
-        document.getElementById('diffInfo').innerHTML =
-            '差集：<br>' + escapeHtml(shortCircle(res.sels[0])) + '：' + (aArea || '0m²') +
-            '<br>' + escapeHtml(shortCircle(res.sels[1])) + '：' + (bArea || '0m²');
+        diffParts = res.parts.map(function (p) {
+            renderDiffSide(p.geom, p.circle.color);
+            return {
+                id: p.circle.id, color: p.circle.color, geom: p.geom,
+                label: shortCircle(p.circle),
+                area: fmtArea(circleAreaM2({ polygons: p.geom, companyId: p.circle.companyId }))
+            };
+        });
+        info.innerHTML = '各圈独有部分：<br>' + diffParts.map(function (p) {
+            return escapeHtml(p.label) + '：' + (p.area || '0m²');
+        }).join('<br>');
     } catch (e) {
         console.error('[diff] render throw', e);
         clearDiffOverlays();
-        document.getElementById('diffInfo').textContent = '差集绘制失败：' + (e && e.message ? e.message : e);
+        info.textContent = '独有部分绘制失败：' + (e && e.message ? e.message : e);
     }
 }
 

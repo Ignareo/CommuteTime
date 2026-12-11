@@ -123,7 +123,7 @@
                 <span id="holeAreaInfo" class="hint" style="flex:1;margin:0;text-align:right"></span>
             </div>
             <details style="margin-top:8px">
-                <summary>高级：批量改时长 · 刷新选中圈 · 更换颜色 · 交集差集 · 导出</summary>
+                <summary>高级：批量改时长 · 刷新选中圈 · 更换颜色 · 交集独有部分 · 导出</summary>
                 <div class="row" style="margin-top:6px;flex-wrap:wrap">
                     <button id="selectAllBtn" class="ghost">全选 / 全不选</button>
                     <input type="number" id="batchMinutes" min="1" max="120" placeholder="分钟" style="flex:0 0 70px">
@@ -133,7 +133,7 @@
                 </div>
                 <div class="intersect-bar">
                     <label><input type="checkbox" id="onlyIntersect"> 只显示所选圈的交集</label>
-                    <label><input type="checkbox" id="onlyDiff"> 只显示所选两圈的差集</label>
+                    <label><input type="checkbox" id="onlyDiff" title="每个勾选圈中不属于其它任何勾选圈的区域，按各圈颜色显示（需至少勾选 2 个圈）"> 只显示各圈独有部分</label>
                     <button id="exportIntersectBtn" class="ghost" style="height:24px;font-size:12px">导出交集 GeoJSON</button>
                     <span id="intersectInfo"></span>
                     <span id="diffInfo"></span>

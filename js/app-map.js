@@ -225,11 +225,11 @@ var infoWindow = null;
 var intersectOnly = false;
 var intersectOverlays = [];
 var intersectGeom = null;  // MultiPolygon coordinates in GCJ02
-/* 差集状态（要求刚好2个勾选圈；圈数不符时不渲染也不自动取消勾选） */
+/* 差集状态：每个勾选圈去掉其它勾选圈后的独有区域（至少 2 个圈；
+ * 圈数不足时不渲染也不自动取消勾选） */
 var diffOnly = false;
 var diffOverlays = [];
-var diffGeomA = null;  // 圈A有、B无（A色显示）
-var diffGeomB = null;  // 圈B有、A无（B色显示）
+var diffParts = [];    // [{id,label,color,geom,area}] 各圈独有部分，按勾选顺序
 /* 附近车站线路状态：结果含 markers/polylines，仅内存，随查询或起点删除清空 */
 var stationRunning = false;
 var stationCtrl = null;
