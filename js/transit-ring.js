@@ -1076,8 +1076,16 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 if (sg.transit) broken = true;
                 return;
             }
-            if (sg.transit && sg.transit.off_station) {
+            if (sg.transit) {
                 var mode = navSegMode(sg);
+                /* 反向方案从查询点出发，第一个上车站才是靠近查询点的站（孔洞探针尤其如此：
+                 * 正向方案把洞心当终点，靠 off_station 登记缺失站；反向方案洞心在起点，
+                 * 不登记 on_station 就会漏掉「金汇快速公交站」这类只出现在上车站的站）。 */
+                var on = sg.transit.on_station;
+                if (reverse && mode && on && (on.name || on.stop_name)) {
+                    var onNode = nodeOfStop(on, mode);
+                    if (onNode) putVia(onNode, Math.max(0, planSec - t));
+                }
                 var off = sg.transit.off_station;
                 if (mode && off && (off.name || off.stop_name)) {
                     var vias = sg.transit.via_stops || [];
