@@ -418,8 +418,9 @@ function openPointBubble(lnglat, list) {
  * 圈内/超出几分钟。没有勾选的圈时一次请求也不发。 */
 var probeCache = {};     // 同「起点 + 时段 + 目标点」只查一次：反复右键同一处不再花配额
 
-/* 勾选的圈按「起点 + 出发时段」分组：时段快照不同的圈（早高峰/平峰）必须分别查，
- * 只是时长不同的圈共用一次查询。 */
+/* 勾选的圈按「起点 + 出发时段 + 方向」分组：时段快照不同的圈（早高峰/平峰）
+ * 必须分别查，反向圈与正向圈查询方向相反也不能共用一次查询；只是时长不同的圈
+ * 共用一次查询。 */
 function probeGroups() {
     var groups = [], seen = {};
     circles.forEach(function (c) {
@@ -429,11 +430,12 @@ function probeGroups() {
         var bucket = c.departBucket || '';
         var pin = c.departPin || '';
         var tag = bucket ? tpDepartTag(bucket, pin) : 'now';
-        var key = comp.id + '|' + (comp.city || cityName || '') + '|' + tag;
+        var rev = !!c.reverse;
+        var key = comp.id + '|' + (comp.city || cityName || '') + '|' + tag + '|' + (rev ? 'rev' : 'fwd');
         var g = seen[key];
         if (!g) {
             g = {
-                comp: comp, bucket: bucket, pin: pin,
+                comp: comp, bucket: bucket, pin: pin, reverse: rev,
                 city: comp.city || cityName || '全国', circles: []
             };
             seen[key] = g;
@@ -458,7 +460,7 @@ function probeChips(g, mins) {
 /* 查询记忆键：起点坐标 + 时段片段 + 目标点（约 10m 网格），同键不再重复请求 */
 function probeCacheKey(g, point, tag) {
     return (g.city || '') + '|' + g.comp.lnglat.lng.toFixed(4) + ',' + g.comp.lnglat.lat.toFixed(4) + '|' +
-        tag + '|' + point.lng.toFixed(4) + ',' + point.lat.toFixed(4);
+        tag + '|' + (g.reverse ? 'rev' : 'fwd') + '|' + point.lng.toFixed(4) + ',' + point.lat.toFixed(4);
 }
 
 function probeApply(row, res) {
@@ -512,7 +514,9 @@ function probeWalkFallback(row, point, token, ck) {
     if (probeCache[wk]) { probeFinish(row, ck, token, probeCache[wk]); return; }
     amapRequest('步行规划', {
         run: function (cb) {
-            new AMap.Walking().search([g.comp.lnglat.lng, g.comp.lnglat.lat], [point.lng, point.lat], cb);
+            var from = g.reverse ? [point.lng, point.lat] : [g.comp.lnglat.lng, g.comp.lnglat.lat];
+            var to = g.reverse ? [g.comp.lnglat.lng, g.comp.lnglat.lat] : [point.lng, point.lat];
+            new AMap.Walking().search(from, to, cb);
         },
         isSuccess: function (s, r) { return s === 'complete' && !!(r && r.routes && r.routes.length); },
         onDone: function (status, result) {
@@ -541,7 +545,10 @@ function probeRun(row, point, token) {
         run: function (cb) {
             var ts = new AMap.Transfer({ city: g.city, policy: AMap.TransferPolicy.LEAST_TIME });
             tpApplyLeaveAt(ts, g.pin, g.bucket);
-            ts.search([g.comp.lnglat.lng, g.comp.lnglat.lat], [point.lng, point.lat], cb);
+            // 反向圈表示「此处到达圈起点」的范围，查询方向也要反过来
+            var from = g.reverse ? [point.lng, point.lat] : [g.comp.lnglat.lng, g.comp.lnglat.lat];
+            var to = g.reverse ? [g.comp.lnglat.lng, g.comp.lnglat.lat] : [point.lng, point.lat];
+            ts.search(from, to, cb);
         },
         isSuccess: function (s, r) { return s === 'complete' && !!(r && r.plans && r.plans.length); },
         onDone: function (status, result) {
@@ -569,8 +576,8 @@ function showRightClickProbe(lnglat) {
     if (!groups.length) {
         var hasVisible = circles.some(function (c) { return c.visible !== false; });
         list.textContent = hasVisible ? '勾选的等时圈没有可用的起点'
-            : (circles.length ? '勾选要对比的等时圈，即可查看各起点到这里的公交/地铁耗时'
-                : '添加并勾选等时圈后，可在此对比各起点到这里的公交/地铁耗时');
+            : (circles.length ? '勾选要对比的等时圈，即可查看起点与此处之间的公交/地铁耗时'
+                : '添加并勾选等时圈后，可在此对比起点与此处之间的公交/地铁耗时');
     }
     var rows = groups.map(function (g) {
         var item = document.createElement('div');
@@ -582,7 +589,7 @@ function showRightClickProbe(lnglat) {
         dot.style.background = g.circles[0].color;
         var name = document.createElement('span');
         name.className = 'probe-name';
-        name.textContent = g.comp.name;
+        name.textContent = g.comp.name + (g.reverse ? '（此处→起点）' : '');
         var val = document.createElement('span');
         val.className = 'probe-val';
         val.textContent = '查询中…';
