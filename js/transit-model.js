@@ -1315,14 +1315,15 @@ function tpApplyLeaveAt(inst, pin, bucket) {
 }
 /* tag 由调用方传入（见 tpDepartTag）：圈把时段快照在 departBucket/departPin 上，
  * 导航缓存键必须用它，否则「选中早高峰、下午建圈」会按下午的桶写缓存，上午的样本复用不上。 */
-function tpNavKey(cityKey, origin, node, tag) {
+function tpNavKey(cityKey, origin, node, tag, reverse) {
     /* 同名公交站可能相距两三百米（人民广场一带有多个），只按站名会在这两个站之间
      * 复用同一份导航结果。坐标量化到 3 位小数（约 100m 网格）参与键；v2 前缀让
-     * 不含坐标的旧缓存自然失效，避免继续复用错误的同名站结果。 */
+     * 不含坐标的旧缓存自然失效，避免继续复用错误的同名站结果。
+     * 反向圈（从站点到固定终点）与正向圈的导航方向相反，键里加 |rev 隔离；正向键保持原样。 */
     return 'v2|' + String(cityKey || '') + '|' + (tag || tpDepartBucket()) + '|' +
         origin[0].toFixed(3) + ',' + origin[1].toFixed(3) + '|' +
         node.kind + '|' + Number(node.lng).toFixed(3) + ',' + Number(node.lat).toFixed(3) + '|' +
-        node.name;
+        node.name + (reverse ? '|rev' : '');
 }
 /* 出发时段选择器：③（实时圈的数据源行）与 ④（批量算通勤）两处入口共用同一状态，
  * 任一处改动都同步另一处。只影响新建/刷新的圈与之后发起的批量通勤，

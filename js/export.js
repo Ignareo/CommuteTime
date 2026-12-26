@@ -8,7 +8,8 @@ function circleSpecText(c) {
     var depart = c.departPin ? ((tpDepartLabel(c.departBucket) || '') + ' ' + c.departPin).trim()
         : (tpDepartLabel(c.departBucket) || '现在出发');
     var walk = c.stationWalkMax ? (c.stationWalkMax + 'm') : '默认';
-    return source + '；出发 ' + depart + '；下车后步行≤' + walk;
+    var dir = c.reverse ? '反向（到达该点）' : '出发';
+    return source + '；' + dir + ' ' + depart + '；下车后步行≤' + walk;
 }
 
 function exportGeoJSON() {
@@ -36,6 +37,7 @@ function exportGeoJSON() {
                 mode: c.mode, minutes: c.minutes, approx: c.approx,
                 data_mode: c.dataMode || '', depart_bucket: c.departBucket || '',
                 depart_pin: c.departPin || '', station_walk_max_m: c.stationWalkMax || 0,
+                reverse: !!c.reverse,
                 created_at: c.createdAt || 0, spec: circleSpecText(c),
                 area_m2: Math.round(c.areaM2 != null ? c.areaM2 : circleAreaM2(c)),
                 center: comp ? (toWGS ? gcj02towgs84(comp.lnglat.lng, comp.lnglat.lat)
@@ -121,7 +123,8 @@ function buildState() {
                 id: c.id, createdAt: c.createdAt || 0, companyId: c.companyId, mode: c.mode, minutes: c.minutes,
                 color: c.color, visible: c.visible, precise: !!c.precise,
                 dataMode: c.dataMode || '', geomSig: c.geomSig || '', stationWalkMax: c.stationWalkMax || 0,
-                departBucket: c.departBucket || '', departPin: c.departPin || '', subStep: c.subStep || 0
+                departBucket: c.departBucket || '', departPin: c.departPin || '',
+                reverse: !!c.reverse, subStep: c.subStep || 0
             };
         })
     };
@@ -270,7 +273,7 @@ function applyState(state, merge) {
             }
             existingSigs[sig] = { circle: null, hasGeom: false };
         }
-        var opts = { color: c.color, dataMode: dataMode, geomSig: sig, departBucket: c.departBucket || '', departPin: c.departPin || '', subStep: c.subStep || 0 };
+        var opts = { color: c.color, dataMode: dataMode, geomSig: sig, departBucket: c.departBucket || '', departPin: c.departPin || '', reverse: !!c.reverse, subStep: c.subStep || 0 };
         if (c.createdAt) opts.createdAt = c.createdAt;
         if (c.stationWalkMax) opts.stationWalkMax = c.stationWalkMax;
         if (c.precise !== undefined) opts.precise = !!c.precise;   // v2 及更早无此字段 → 沿用勾选框

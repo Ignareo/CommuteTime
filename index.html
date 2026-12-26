@@ -92,6 +92,9 @@
                     下车后步行上限
                     <input type="number" id="stationWalkMax" min="120" max="2000" step="50" style="flex:0 0 76px"> 米
                 </label>
+                <label id="reverseChkWrap" style="flex:0 0 auto;font-size:12px;color:#374151;display:flex;align-items:center;gap:4px;white-space:nowrap" title="反向等时圈：把此起点位置作为终点，计算其他地点在设定时间内到达该地点的范围；所有公交/地铁导航方向都会反过来。仅实时线网圈支持。">
+                    <input type="checkbox" id="reverseChk" style="width:auto;height:auto;margin:0"> 反向（到达此处）
+                </label>
             </div>
             <div class="row" id="extraLineRow" style="margin-top:6px;display:none">
                 <input type="text" id="extraLineInput" placeholder="补充线路，如 成都:S3资阳线" style="flex:1 1 100px" title="实时圈补查编号线以外的小众线路：填「城市:线路名」；线路名查不到时用「城市:线路名=查询名」指定 LineSearch 请求串。仅对新建/刷新的圈生效，已有圈不自动重算。">

@@ -85,7 +85,7 @@ function sigIsStale(sig) { return !!sig && sig.indexOf('|wd0830|') >= 0; }
 
 /* departTag = tpDepartTag(桶, 钉住时刻)：钉住时带 @HH:mm，夜间「现在出发」带 @hHH，
  * 其余保持裸桶以兼容旧缓存。 */
-function circleSig(companyId, mode, minutes, preciseFlag, dataMode, departTag, stationWalkMax) {
+function circleSig(companyId, mode, minutes, preciseFlag, dataMode, departTag, stationWalkMax, reverse) {
     var comp = companies[companyId];
     if (!comp || !comp.lnglat) return null;
     var parts = [mode, minutes, comp.lnglat.lng.toFixed(6), comp.lnglat.lat.toFixed(6)];
@@ -102,6 +102,8 @@ function circleSig(companyId, mode, minutes, preciseFlag, dataMode, departTag, s
         parts.push('precise', TRANSIT_PRECISE_VER, departTag || tpDepartBucket(), currentWalkSpeed(),
             clampStationRadius(stationWalkMax) || TP_STATION_RADIUS_MAX,
             tpSpeedSig(comp.city || cityName), tpAlgoSig());
+        // 反向圈（其他地点到达此点）与正向圈几何不同，只有反向时追加标记，正向签名保持原样
+        if (reverse) parts.push('rev');
     }
     return parts.join('|');
 }
@@ -316,7 +318,7 @@ function onRetimeSelected() {
         addCircleFrom(old.companyId, old.mode, m, false, {
             color: old.color, precise: old.precise, dataMode: old.dataMode,
             departBucket: old.departBucket, departPin: old.departPin,
-            stationWalkMax: old.stationWalkMax, subStep: old.subStep,
+            stationWalkMax: old.stationWalkMax, reverse: !!old.reverse, subStep: old.subStep,
             createdAt: old.createdAt, onDone: done
         });
     });
@@ -365,7 +367,7 @@ function onRefreshSelected() {
         // 当前签名（不用 old.geomSig）：删缓存后重建才会真正重算。时段桶必须用圈自己的，
         // 否则「下午刷新早高峰圈」会按下午的桶查缓存，删错键、还可能命中旧几何跳过重算。
         var curSig = circleSig(old.companyId, old.mode, old.minutes, !!old.precise, old.dataMode,
-            tpDepartTag(old.departBucket, old.departPin), old.stationWalkMax);
+            tpDepartTag(old.departBucket, old.departPin), old.stationWalkMax, !!old.reverse);
         // 失败/取消要把旧几何还回它自己的签名，否则刷新页面后旧圈会变成「待计算」
         var oldSig = old.geomSig || curSig;
         var oldPolys = fetchGeom(oldSig) || old.polygons;
@@ -375,7 +377,7 @@ function onRefreshSelected() {
             color: old.color, precise: old.precise, dataMode: old.dataMode,
             departBucket: old.departBucket, departPin: old.departPin,
             // 圈自己的步行上限也要随刷新保留，否则 1500m 的旧圈会被悄悄按默认 900m 重算
-            stationWalkMax: old.stationWalkMax, subStep: old.subStep, createdAt: old.createdAt,
+            stationWalkMax: old.stationWalkMax, reverse: !!old.reverse, subStep: old.subStep, createdAt: old.createdAt,
             onDone: function (ok, fresh) {
                 if (!ok && oldSig && oldPolys && oldPolys.length && !geomCache[oldSig]) {
                     // 按原格式写回：v2 带起点/目标秒/步行上限，否则会退化成存多边形
@@ -420,6 +422,13 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
         notify(false);
         return;
     }
+    // 反向圈：把起点位置当终点，计算其他地点到达它的范围（仅实时线网圈支持，导航方向反过来）。
+    // 恢复/导入/刷新沿用圈自己的 reverse；新建才读当前勾选框，其他模式静默按正向处理。
+    var useReverse = isTransitMode && dataMode === 'precise';
+    var reverse = (opts && opts.reverse !== undefined)
+        ? !!opts.reverse
+        : (useReverse && !!(document.getElementById('reverseChk') && document.getElementById('reverseChk').checked));
+    if (!useReverse) reverse = false;
     var color = (opts && opts.color) || PALETTE[circleSeq % PALETTE.length];
     // 实时圈快照创建时的下车后步行上限：改配置只影响新建/刷新圈，标签须显示本圈实际用的值
     var stationWalkMax = 0;
@@ -443,16 +452,16 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
     var savedSig = (opts && opts.geomSig) || '';
     if (sigIsStale(savedSig)) savedSig = '';
     var geomSig = savedSig || circleSig(companyId, mode, minutes, precise, dataMode,
-        tpDepartTag(departBucket, departPin), stationWalkMax);
+        tpDepartTag(departBucket, departPin), stationWalkMax, reverse);
     var savedCreatedAt = Number(opts.createdAt);
     var createdAt = (isFinite(savedCreatedAt) && savedCreatedAt > 0) ? savedCreatedAt : Date.now();
     var circle = {
         id: ++circleSeq,
         createdAt: createdAt,
         companyId: companyId,
-        label: circleLabel(comp, mode, minutes, !isTransit && !precise, precise, 0, dataMode, stationWalkMax, departBucket, departPin),
+        label: circleLabel(comp, mode, minutes, !isTransit && !precise, precise, 0, dataMode, stationWalkMax, departBucket, departPin, reverse),
         mode: mode, minutes: minutes, color: color, approx: !isTransit && !precise, precise: precise,
-        dataMode: dataMode, stationWalkMax: stationWalkMax, departBucket: departBucket, departPin: departPin,
+        dataMode: dataMode, stationWalkMax: stationWalkMax, departBucket: departBucket, departPin: departPin, reverse: reverse,
         subStep: subStep, subRings: [],
         geomSig: geomSig,
         polygons: [], overlays: [], visible: true, areaM2: 0
@@ -604,7 +613,7 @@ function addCircleFrom(companyId, mode, minutes, skipSave, opts) {
     } else if (dataMode === 'precise') {
         // 实时线网圈：现查站点/线路并逐站松弛，再做一轮边界导航复核，约 40~90 秒，独占进度条与按钮
         // departBucket/departPin 传进建圈流程：导航复核要钉出发时刻，缓存键也要用圈自己的桶
-        var tCtrl = { aborted: false, departBucket: departBucket, departPin: departPin, stationWalkMax: circle.stationWalkMax };
+        var tCtrl = { aborted: false, departBucket: departBucket, departPin: departPin, stationWalkMax: circle.stationWalkMax, reverse: circle.reverse };
         var tFinished = false;
         circle._abort = function () {
             if (circle._cancelled) return;
@@ -1173,8 +1182,21 @@ function renderCircleList() {
         div.appendChild(check);
         div.appendChild(dot);
         div.appendChild(label);
-        if (subCtl) div.appendChild(subCtl);
-        div.appendChild(delBtn);
+        var ctrls = document.createElement('div');
+        ctrls.className = 'circle-ctrls';
+        var ctrlRow = document.createElement('div');
+        ctrlRow.className = 'circle-ctrl-row';
+        if (subCtl) ctrlRow.appendChild(subCtl);
+        ctrlRow.appendChild(delBtn);
+        ctrls.appendChild(ctrlRow);
+        if (c.reverse) {
+            var revTag = document.createElement('span');
+            revTag.className = 'rev-tag';
+            revTag.textContent = '到达此处';
+            revTag.title = '反向等时圈：其他地点在设定时间内到达此点的范围';
+            ctrls.appendChild(revTag);
+        }
+        div.appendChild(ctrls);
         if (c.visible === false) div.style.opacity = '0.5';
         box.appendChild(div);
     });
@@ -1330,7 +1352,7 @@ function fmtArea(m2) {
     return Math.round(m2) + 'm²';
 }
 
-function circleLabel(comp, mode, minutes, approx, precise, areaM2, dataMode, stationWalkMax, departBucket, departPin) {
+function circleLabel(comp, mode, minutes, approx, precise, areaM2, dataMode, stationWalkMax, departBucket, departPin, reverse) {
     var s = comp.name + ' · ' + MODE_LABEL[mode] + ' ' + minutes + ' 分钟' + (approx ? '(近似)' : (precise ? '(路网)' : ''));
     var isTransit = (mode !== 'walk' && mode !== 'ride' && mode.indexOf('mapbox-') !== 0);
     if (isTransit) {
@@ -1339,6 +1361,7 @@ function circleLabel(comp, mode, minutes, approx, precise, areaM2, dataMode, sta
         var dep = (dataMode === 'precise') ? tpDepartLabel(departBucket) : '';
         if (dep && departPin) dep += ' ' + departPin;
         s += (dataMode === 'precise') ? ('(实时' + (dep ? '·' + dep : '') + ')') : '(旧数据)';
+        if (dataMode === 'precise' && reverse) s += ' · 反向（到达此处）';
         if (dataMode === 'precise' && stationWalkMax) s += ' · 下车后步行上限' + stationWalkMax + 'm';
     }
     var a = fmtArea(areaM2);
@@ -1353,7 +1376,7 @@ function refreshCircleLabel(c) {
     c.areaM2 = circleAreaM2(c);
     // 有几何就不再是「待计算」；恢复存档时缺几何的圈靠这个标记提示用户手动重算
     if (c.polygons && c.polygons.length) c.pendingCompute = false;
-    c.label = circleLabel(comp, c.mode, c.minutes, c.approx, c.precise, c.areaM2, c.dataMode, c.stationWalkMax, c.departBucket, c.departPin);
+    c.label = circleLabel(comp, c.mode, c.minutes, c.approx, c.precise, c.areaM2, c.dataMode, c.stationWalkMax, c.departBucket, c.departPin, c.reverse);
     if (c.subStep && c.subRings && c.subRings.length) c.label += ' · 子圈' + c.subStep + '′';
     if (c.pendingCompute) c.label += ' · 待计算';
     renderCircleList();

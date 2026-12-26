@@ -57,6 +57,14 @@
     }
     .dot { width: 12px; height: 12px; border-radius: 3px; flex-shrink: 0; }
     .circle-item .label { flex: 1; }
+    .circle-item .circle-ctrls {
+        flex: 0 0 auto; display: flex; flex-direction: column; align-items: center; gap: 3px;
+    }
+    .circle-item .circle-ctrl-row { display: flex; align-items: center; gap: 6px; }
+    .circle-item .rev-tag {
+        font-size: 11px; color: #7c3aed; background: #f5f3ff;
+        border: 1px solid #ddd6fe; border-radius: 3px; padding: 0 4px; white-space: nowrap;
+    }
     .circle-item .sub-ring-ctl {
         display: inline-flex; align-items: center; gap: 2px; flex: 0 0 auto;
         font-size: 11px; color: #6b7280; white-space: nowrap;

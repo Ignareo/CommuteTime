@@ -4,6 +4,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     // 每个圈只在本圈临时速度表上学样本；失败/取消也由 terminate 释放，绝不写回基线
     tpSpeedBeginCircle();
     var origin = [comp.lnglat.lng, comp.lnglat.lat];
+    // 反向圈：origin 作为固定终点，所有导航查询改成「站点 → origin」，模型/几何口径不变
+    var reverse = !!(ctrl && ctrl.reverse);
     var want = mode;
     var targetSec = minutes * 60;
     // 软地平线：多算 18%，让「模型判为略超时」的站也留下估值，边界复核才有对象可比
@@ -81,7 +83,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     /* 排查摘要挂 window.__tpDebug：预算、调用次数、可达站到达分钟一目了然，不必临时加日志 */
     function debugInfo(extra) {
         var info = {
-            origin: origin, minutes: minutes, mode: want, walkSpeed: currentWalkSpeed(),
+            origin: origin, minutes: minutes, mode: want, reverse: reverse, walkSpeed: currentWalkSpeed(),
             // 出发时段：pin 为空表示按调用时刻规划，否则导航查询都钉在该时刻
             depart: { bucket: departBucket, pin: departPin || '', tag: departTag },
             nearRadius: Math.round(nearRadius), pois: nearPois.length, nearPages: nearPages,
@@ -974,6 +976,19 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         return key === 'SUBWAY' ? 'metro' : (key === 'BUS' ? 'bus' : '');
     }
 
+    /* 反向导航方案是「站点 → 固定终点」：方案开头从站点走到首个上车点的步行不属于
+     * 「从站点出发」的耗时，与正向末尾「下车后步行」对称，作为 navTail 扣掉。 */
+    function navPlanHead(plan) {
+        var h = 0, segs = (plan && plan.segments) || [];
+        for (var i = 0; i < segs.length; i++) {
+            var sg = segs[i];
+            if (!sg) continue;
+            if (sg.transit || sg.bus) break;
+            h += Number(sg.transit_time || sg.time) || 0;
+        }
+        return h;
+    }
+
     /* 把方案里每个乘车段的下车站登记成「免费锚点」：段用时（秒）累加即该站的门到门
      * 上界。Transfer 一次返回多段，换乘站因此无需额外请求就能拿到一个真实到达时刻；
      * 上车站与下一段的上车站重复，只取下车站。同名站可能不止一个（公交站常见），
@@ -981,9 +996,18 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
      * 途经站也按段内位置摊销出到站时刻：高德方案已经给出整条乘车段的站序，只登记
      * 下车站会让「快到终点才被锚定」的中间站漏在圈外（实测去申迪东路购物村走 51 路
      * 经过生态园路站，旧逻辑只锚定购物村，生态园路只有模型估值 60 分钟被挡在圈外）。
-     * 有坐标时按累计距离占比，坐标缺失时按站数均分；不增加任何请求。 */
-    function navPlanStops(plan, targetKey, registerUnknown) {
+     * 有坐标时按累计距离占比，坐标缺失时按站数均分；不增加任何请求。
+     * 反向口径：方案从站点出发到固定终点，站点耗时取「从该站到终点」的后缀时间
+     * （方案总时长 − 从方案起点到该站的累计时刻），与模型反向松弛的估值同向。 */
+    function navPlanStops(plan, targetKey, registerUnknown, reverse) {
         var t = 0, broken = false, targetMid = Infinity;
+        var segs = plan.segments || [];
+        var planSec = Number(plan.time) || 0;
+        if (reverse && !(planSec > 0)) {
+            segs.forEach(function (sg) {
+                planSec += Number(sg.transit_time || sg.time) || 0;
+            });
+        }
         function stopLoc(stop) {
             var loc = stop && stop.location, lng, lat;
             if (Array.isArray(loc)) { lng = parseFloat(loc[0]); lat = parseFloat(loc[1]); }
@@ -1044,7 +1068,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             }
             put(n, sec);
         }
-        (plan.segments || []).forEach(function (sg) {
+        segs.forEach(function (sg) {
             if (broken) return;
             var segSec = Number(sg.transit_time || sg.time) || 0;
             // 乘车段缺用时会让后续累加整体偏小，宁可从这里起不再登记
@@ -1071,15 +1095,29 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                         vias.forEach(function (v, vi) {
                             var frac = (allGeo && total > 0) ? cum[vi + 1] / total : (vi + 1) / (vias.length + 1);
                             var nv = nodeOfStop(v, mode);
-                            if (nv) putVia(nv, t + segSec * frac);
+                            if (nv) {
+                                var viaSec = reverse
+                                    ? Math.max(0, planSec - (t + segSec * frac))
+                                    : (t + segSec * frac);
+                                putVia(nv, viaSec);
+                            }
                         });
                     }
                     var n = nodeOfStop(off, mode);
-                    if (n) put(n, t + segSec);
+                    if (n) {
+                        var offSec = reverse
+                            ? Math.max(0, planSec - (t + segSec))
+                            : (t + segSec);
+                        put(n, offSec);
+                    }
                 }
             }
             t += segSec;
         });
+        if (reverse && targetKey && nodes[targetKey] && kindAllowed(nodes[targetKey].kind)) {
+            // 方案起点就是被查询的站点：站点到终点耗时 = 方案总时长 − 开头步行
+            put(nodes[targetKey], Math.max(0, planSec - navPlanHead(plan)));
+        }
         return targetMid;
     }
 
@@ -1386,8 +1424,11 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         // 钉住「本圈时段」的时刻（选「现在出发」时 departPin 为空，行为与原来一致）。
         // bucket 决定取哪一天：自定义工作日 10:00 不能按时刻反查成「周末 10:00」。
         tpApplyLeaveAt(ts, departPin, departBucket);
+        // 反向圈把查询方向反过来：从站点（或孔洞点）到固定终点 origin
+        var from = reverse ? [node.lng, node.lat] : origin;
+        var to = reverse ? origin : [node.lng, node.lat];
         amapRequest('导航复核', {
-            run: function (c2) { ts.search(origin, [node.lng, node.lat], c2); },
+            run: function (c2) { ts.search(from, to, c2); },
             isSuccess: function (s, r) { return s === 'complete' && !!(r && r.plans && r.plans.length); },
             onDone: function (st, r) {
                 if (st !== 'success' || !r || !r.plans || !r.plans.length) {
@@ -1426,10 +1467,15 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                     cb(null, 0, Infinity, 0, { b: b, q: want, p: policyTag, noSol: false });
                     return;
                 }
-                var mid = navPlanStops(bestPlan, node.key, !!(opts && opts.registerUnknown));
-                // 最后一段步行：navSec 是门到门，mid 是下车站时刻，两者之差就是它。
-                // 外推接驳系数时必须扣掉，否则「真实接驳」里混着最后步行，比值系统性偏大。
-                var tail = (isFinite(mid) && mid > 0) ? Math.max(0, Number(bestPlan.time) - mid) : 0;
+                var mid = navPlanStops(bestPlan, node.key, !!(opts && opts.registerUnknown), reverse);
+                // 最后一段步行（正向）或开头一段步行（反向）：navSec 是门到门，
+                // 外推接驳系数时必须扣掉不属于站点耗时的那段步行，否则「真实接驳」会偏大。
+                var tail;
+                if (reverse) {
+                    tail = navPlanHead(bestPlan);
+                } else {
+                    tail = (isFinite(mid) && mid > 0) ? Math.max(0, Number(bestPlan.time) - mid) : 0;
+                }
                 navNoteWalk(bestPlan);
                 cb(bestSec, bestKind, mid, tail, { b: b, q: want, p: policyTag });
             }
@@ -1611,7 +1657,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
              * 却能把整段途经站的到站时刻一次性补齐。 */
             if (n.best >= targetSec * TP_NAV_EDGE_AUDIT_NEAR &&
                 n.best <= targetSec * TP_NAV_CACHE_RECHECK_MAX) return;
-            takeNavHit(tpNavGet(tpNavKey(cityKey, origin, n, departTag)), n);
+            takeNavHit(tpNavGet(tpNavKey(cityKey, origin, n, departTag, reverse)), n);
         });
     }
 
@@ -1680,7 +1726,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             }
             var node = nodes[navQueue[navIdx++].key];
             if (!node || node.navSec || node.navNoSol) continue;
-            var ck = tpNavKey(cityKey, origin, node, departTag);
+            var ck = tpNavKey(cityKey, origin, node, departTag, reverse);
             if (takeNavHit(tpNavGet(ck), node)) continue;
             navCalls++;
             calls++;

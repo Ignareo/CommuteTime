@@ -42,12 +42,13 @@ function shareLink() {
     qs.set('min', String(sels[0].minutes));
     // 等时圈：起点序号,模式,分钟,精确,数据源,出发桶,钉住时刻,下车后步行上限
     // 后三项不进链接会让固定时段/步行上限的圈被接收端当前设置静默改造
+    // 数据源 token：l=旧到达圈，p=实时正向，pr=实时反向（反向标记不新增字段，旧链接解析不变）
     sels.forEach(function (c) {
         var idx = pos[c.companyId];
         if (idx === undefined) return;
+        var dmToken = c.dataMode === 'precise' ? (c.reverse ? 'pr' : 'p') : 'l';
         qs.append('circle', [idx, c.mode, c.minutes, c.precise ? '1' : '0',
-            c.dataMode === 'precise' ? 'p' : 'l',
-            c.departBucket || '', c.departPin || '', c.stationWalkMax || 0].join(','));
+            dmToken, c.departBucket || '', c.departPin || '', c.stationWalkMax || 0].join(','));
     });
     if (intersectOnly && sels.length >= 2) qs.set('intersect', '1');
     var url = location.href.split('?')[0] + '?' + qs.toString();
@@ -95,13 +96,15 @@ function applyDeepLink() {
             var md = p.slice(1, at).join(',') || mode;
             if (!MODE_LABEL[md]) md = mode;
             var walkMax = tail === 6 ? parseInt(p[p.length - 1], 10) : NaN;
+            var dmToken = p[at + 2] || '';
             return {
                 company: added[ci], mode: md, minutes: m,
                 precise: p[at + 1] === '1',
-                dataMode: p[at + 2] === 'p' ? 'precise' : 'legacy',
+                dataMode: (dmToken === 'p' || dmToken === 'pr') ? 'precise' : 'legacy',
                 departBucket: tail === 6 ? (p[at + 3] || '') : '',
                 departPin: tail === 6 ? (p[at + 4] || '') : '',
-                stationWalkMax: isFinite(walkMax) ? walkMax : 0
+                stationWalkMax: isFinite(walkMax) ? walkMax : 0,
+                reverse: dmToken === 'pr'
             };
         }).filter(Boolean);
         var builds;
@@ -117,13 +120,13 @@ function applyDeepLink() {
                     addCircleFrom(x.company.id, x.mode, x.minutes, true, {
                         precise: x.precise, dataMode: x.dataMode,
                         departBucket: x.departBucket, departPin: x.departPin,
-                        stationWalkMax: x.stationWalkMax, onDone: done
+                        stationWalkMax: x.stationWalkMax, reverse: x.reverse, onDone: done
                     });
                 };
             });
         } else {
             builds = added.map(function (comp) {
-                return function (done) { addCircleFrom(comp.id, mode, minutes, true, { onDone: done }); };
+                return function (done) { addCircleFrom(comp.id, mode, minutes, true, { reverse: false, onDone: done }); };
             });
         }
         if (!builds.length) return true;
@@ -657,6 +660,7 @@ function initApp() {
         var dmHint = document.getElementById('transitDataHint');
         var dpRow = document.getElementById('departRow');
         var exRow = document.getElementById('extraLineRow');
+        var revWrap = document.getElementById('reverseChkWrap');
         if (!modeSel || !dmSel) return;
         function sync() {
             var transit = modeSel.value === 'SUBWAY,BUS' || modeSel.value === 'SUBWAY' || modeSel.value === 'BUS';
@@ -665,9 +669,11 @@ function initApp() {
             if (!transit) dmSel.value = 'legacy';
             dmSel.title = transit ? '公交/地铁等时圈的数据源' : '仅公交/地铁圈可选数据源';
             if (dmHint) dmHint.style.display = transit ? '' : 'none';
-            // 出发时段与补充线路只对实时线网圈有效：高德到达圈接口没有出发时间参数
-            if (dpRow) dpRow.style.display = (transit && dmSel.value === 'precise') ? '' : 'none';
-            if (exRow) exRow.style.display = (transit && dmSel.value === 'precise') ? '' : 'none';
+            // 出发时段、补充线路与反向勾选只对实时线网圈有效：高德到达圈接口没有这些能力
+            var preciseTransit = transit && dmSel.value === 'precise';
+            if (dpRow) dpRow.style.display = preciseTransit ? '' : 'none';
+            if (exRow) exRow.style.display = preciseTransit ? '' : 'none';
+            if (revWrap) revWrap.style.display = preciseTransit ? '' : 'none';
         }
         // 旧到达圈/Mapbox 上限 60 分钟，实时线网圈与步行/骑行可到 120。只在用户主动切换时
         // 钳制已填时长：初始化时 URL/方案包可能恢复了 90 分钟的实时圈，不能在这里抹掉。
