@@ -127,6 +127,37 @@
     .intersect-bar { display: flex; gap: 6px; align-items: center; font-size: 12px; color: #374151; margin-top: 8px; flex-wrap: wrap; }
     .intersect-bar label { display: flex; gap: 4px; align-items: center; white-space: nowrap; }
     .circle-item input[type=checkbox] { width: auto; height: auto; margin: 0; }
+    .multi-item {
+        border: 1px solid #e5e7eb; border-radius: 6px; padding: 6px 8px;
+        margin-top: 6px; background: #fff;
+    }
+    .multi-item-head { display: flex; align-items: center; gap: 6px; }
+    .multi-name {
+        flex: 1; min-width: 0; font-size: 13px;
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .multi-item-head button { margin: 0; height: 24px; padding: 0 8px; font-size: 12px; flex: 0 0 auto; }
+    .multi-item-row { display: flex; align-items: center; gap: 6px; margin-top: 5px; }
+    .multi-item-row select { flex: 1 1 0; min-width: 0; height: 28px; font-size: 12px; }
+    .multi-item-row input[type=time] { flex: 0 0 86px; height: 28px; font-size: 12px; }
+    .multi-result-card {
+        margin-top: 8px; padding: 8px; border-radius: 6px;
+        background: #f8fafc; border: 1px solid #e2e8f0;
+    }
+    .multi-best { font-size: 13px; color: #111827; line-height: 1.6; }
+    .multi-best b { color: #b45309; }
+    .multi-res-item { margin-top: 8px; padding-top: 8px; border-top: 1px dashed #e5e7eb; font-size: 12px; }
+    .multi-res-head { display: flex; align-items: baseline; gap: 6px; }
+    .multi-res-rank { flex: 0 0 auto; color: #6b7280; }
+    .multi-res-name { flex: 1; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+    .multi-res-total { flex: 0 0 auto; color: #b45309; font-weight: 600; }
+    .multi-res-part { margin-top: 2px; color: #6b7280; line-height: 1.55; }
+    .multi-fail { color: #dc2626; }
+    .multi-marker-label {
+        display: inline-block; padding: 1px 5px; border-radius: 3px;
+        background: #fff; border: 1px solid #d97706; color: #92400e;
+        font-size: 11px; white-space: nowrap;
+    }
     .hole-label {
         display: inline-flex; align-items: center; gap: 4px;
         padding: 2px 6px; border-radius: 4px; border: 1px solid #d1d5db;

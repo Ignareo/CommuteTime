@@ -923,4 +923,6 @@ function renderCompanySelects() {
     addOpt('dist', '按直线距离排序');
     var hasPrev = Array.from(sortSel.options).some(function (o) { return o.value === sortPrev; });
     sortSel.value = hasPrev ? sortPrev : 'max';
+    // 多目的地功能也从 ① 的起点列表取地点：新增/删除/恢复起点后同步刷新
+    if (typeof multiRenderCompanySelect === 'function') multiRenderCompanySelect();
 }

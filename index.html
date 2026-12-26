@@ -155,7 +155,26 @@
         </section>
 
         <section>
-            <h2>④ 候选地点</h2>
+            <h2>④ 多目的地最优出发点</h2>
+            <div class="row">
+                <select id="multiCompanySel" title="从已设置的起点位置中选择"></select>
+                <button id="multiAddCompanyBtn" class="ghost" title="把选中的已设起点加入多目的地列表">添加已设起点</button>
+            </div>
+            <div class="row" style="margin-top:4px">
+                <input type="text" id="multiPlaceInput" placeholder="或输入地点名搜索">
+                <button id="multiAddBtn" class="ghost" title="按关键词或经纬度添加地点">添加地点</button>
+            </div>
+            <div id="multiList"><div class="hint" id="multiEmptyHint">添加多个地点；每个地点可单独设置「到达 / 出发」方向和时刻，计算总耗时最短的出发点。</div></div>
+            <div class="row" style="margin-top:6px">
+                <button id="multiRunBtn" title="先用本地线网估算，再对少数局部最优候选做真实导航复核">计算最优出发点</button>
+                <button id="multiClearBtn" class="warn" style="margin-left:auto" title="清空地点与结果">清空</button>
+            </div>
+            <div class="hint">周边检索每个地点 1 次；线路查询优先复用本地缓存；真实导航只复核少数局部最优候选点（约 10~20 次），结果会标在地图上。</div>
+            <div id="multiResult"></div>
+        </section>
+
+        <section>
+            <h2>⑤ 候选地点</h2>
             <div class="row">
                 <button id="searchPoiBtn" title="在已勾选的等时圈范围内检索住宅类地点">通勤圈内检索</button>
                 <button id="importBtn" class="ghost" title="按名单逐个关键词定位，不受等时圈限制">任意地点检索</button>
@@ -245,6 +264,7 @@
 <script src="js/circles.js"></script>
 <script src="js/pois.js"></script>
 <script src="js/stations.js"></script>
+<script src="js/multi-origin.js"></script>
 <script src="js/commute.js"></script>
 <script src="js/export.js"></script>
 <script src="js/boot.js"></script>
