@@ -16,6 +16,7 @@ var MULTI_AREA_RADIUS = 1200;          // 每个地点周边站点检索半径�
 var MULTI_MAX_LINES = 80;              // 最多加载的线路数，避免线路查询失控
 var MULTI_MAX_VERIFY_CALLS = 18;       // 真实导航复核总调用上限（候选数 × 地点数）
 var MULTI_MIN_PICK_DIST = 700;         // 多个局部最优候选的最小间距（米）
+var MULTI_NAV_CACHE_MAX = 200;         // 导航/步行缓存条目上限，控制 localStorage 体积
 
 var multiPlaces = loadJson(MULTI_PLACES_KEY, []);
 if (!Array.isArray(multiPlaces)) multiPlaces = [];
@@ -40,10 +41,16 @@ if (!multiNavCache || typeof multiNavCache !== 'object') multiNavCache = {};
             city: String(p.city || ''),
             dir: p.dir === 'from' ? 'from' : 'to',
             mode: p.mode || 'wd-am',
-            time: p.time || '08:00'
+            time: p.time || '08:00',
+            weights: []
         };
         if (q.mode !== 'now' && !TP_DEPART_PRESET[q.mode]) q.mode = 'wd-am';
         q.time = tpNormalizeHm(q.time) || (TP_DEPART_PRESET[q.mode] && TP_DEPART_PRESET[q.mode].hm) || '08:00';
+        (Array.isArray(p.weights) ? p.weights : []).forEach(function (r) {
+            if (!Array.isArray(r) || r.length < 2) return;
+            var mn = Number(r[0]), w = Number(r[1]);
+            if (isFinite(mn) && mn >= 0 && isFinite(w) && w >= 0) q.weights.push([mn, w]);
+        });
         if (!q.id) q.id = 'mp' + (++multiPlaceSeq);
         else {
             var n = parseInt(String(q.id).replace(/\D/g, ''), 10);
@@ -55,7 +62,28 @@ if (!multiNavCache || typeof multiNavCache !== 'object') multiNavCache = {};
 })();
 
 function multiSavePlaces() {
-    saveJson(MULTI_PLACES_KEY, multiPlaces);
+    // 只写非空字段，权重用 [阈值, 权重] 紧凑数组，减少 localStorage 占用
+    var data = multiPlaces.map(function (p) {
+        var o = { id: p.id, name: p.name, lng: p.lng, lat: p.lat, dir: p.dir, mode: p.mode, time: p.time };
+        if (p.city) o.city = p.city;
+        if (p.weights && p.weights.length) o.weights = p.weights;
+        return o;
+    });
+    saveJson(MULTI_PLACES_KEY, data);
+}
+
+/* 权重：默认 1；命中「耗时 > 阈值」的规则里取阈值最大的一条 */
+function multiPlaceWeight(p, sec) {
+    if (sec == null || !isFinite(sec) || !p.weights || !p.weights.length) return 1;
+    var w = 1, bestMin = -Infinity;
+    for (var i = 0; i < p.weights.length; i++) {
+        var r = p.weights[i];
+        if (!r) continue;
+        var mn = Number(r[0]), val = Number(r[1]);
+        if (!isFinite(mn) || !isFinite(val)) continue;
+        if (sec > mn * 60 && mn > bestMin) { bestMin = mn; w = val; }
+    }
+    return w;
 }
 
 function multiNowHm() {
@@ -257,6 +285,82 @@ function multiRenderList() {
         timeRow.appendChild(timeSel);
         timeRow.appendChild(timeInp);
         item.appendChild(timeRow);
+
+        var wHead = document.createElement('div');
+        wHead.className = 'multi-item-row multi-weight-head';
+        var wHint = document.createElement('span');
+        wHint.className = 'hint';
+        wHint.textContent = '权重规则（默认 1）';
+        wHint.title = '超过设定分钟数后按对应权重计入总代价；命中多条时取阈值最大的一条';
+        var wAdd = document.createElement('button');
+        wAdd.type = 'button';
+        wAdd.className = 'ghost';
+        wAdd.textContent = '＋规则';
+        wAdd.onclick = function () {
+            if (multiRunning) return;
+            if (!p.weights) p.weights = [];
+            var last = p.weights[p.weights.length - 1];
+            p.weights.push(last ? [Number(last[0]) + 15, Number(last[1]) * 2] : [0, 1]);
+            multiSavePlaces();
+            multiRenderList();
+            multiClearResult();
+        };
+        wHead.appendChild(wHint);
+        wHead.appendChild(wAdd);
+        item.appendChild(wHead);
+
+        (p.weights || []).forEach(function (rule, idx) {
+            var wr = document.createElement('div');
+            wr.className = 'multi-item-row multi-weight-rule';
+            var t1 = document.createElement('span');
+            t1.textContent = '超过';
+            var minInp = document.createElement('input');
+            minInp.type = 'number';
+            minInp.min = '0';
+            minInp.step = '1';
+            minInp.value = rule[0];
+            minInp.title = '阈值（分钟）';
+            var t2 = document.createElement('span');
+            t2.textContent = '分钟→权重';
+            var wInp = document.createElement('input');
+            wInp.type = 'number';
+            wInp.min = '0';
+            wInp.step = '0.1';
+            wInp.value = rule[1];
+            wInp.title = '权重';
+            var delW = document.createElement('button');
+            delW.type = 'button';
+            delW.className = 'ghost';
+            delW.textContent = '✕';
+            delW.title = '删除该权重规则';
+            function applyWeightRule() {
+                var mn = Number(minInp.value), val = Number(wInp.value);
+                if (!isFinite(mn) || mn < 0 || !isFinite(val) || val < 0) {
+                    toast('阈值和权重需为非负数字');
+                    minInp.value = p.weights[idx][0];
+                    wInp.value = p.weights[idx][1];
+                    return;
+                }
+                p.weights[idx] = [mn, val];
+                multiSavePlaces();
+                multiClearResult();
+            }
+            minInp.onchange = applyWeightRule;
+            wInp.onchange = applyWeightRule;
+            delW.onclick = function () {
+                if (multiRunning) return;
+                p.weights.splice(idx, 1);
+                multiSavePlaces();
+                multiRenderList();
+                multiClearResult();
+            };
+            wr.appendChild(t1);
+            wr.appendChild(minInp);
+            wr.appendChild(t2);
+            wr.appendChild(wInp);
+            wr.appendChild(delW);
+            item.appendChild(wr);
+        });
         box.appendChild(item);
     });
 }
@@ -604,7 +708,10 @@ function multiScorePoint(P, distMaps, places, graph, walkMs, walkMax) {
             if (c < best) best = c;
         }
         if (!isFinite(best)) { fails++; parts.push(Infinity); }
-        else { total += best; parts.push(best); }
+        else {
+            total += best * multiPlaceWeight(pl, best);
+            parts.push(best);
+        }
     }
     return { total: fails ? total + fails * 1e7 : total, rawTotal: total, fails: fails, parts: parts };
 }
@@ -688,11 +795,19 @@ function multiNavGet(key) {
     return e;
 }
 function multiNavSet(key, sec) {
-    multiNavCache[key] = { t: Date.now(), s: sec };
+    var now = Date.now();
+    // 写入前顺手清掉过期条目，控制 localStorage 体积
+    Object.keys(multiNavCache).forEach(function (k) {
+        var e = multiNavCache[k];
+        if (!e) { delete multiNavCache[k]; return; }
+        var ttl = e.s == null ? MULTI_NAV_NOSOL_TTL : MULTI_NAV_TTL;
+        if (now - (e.t || 0) > ttl) delete multiNavCache[k];
+    });
+    multiNavCache[key] = { t: now, s: sec };
     var keys = Object.keys(multiNavCache);
-    if (keys.length > 300) {
+    if (keys.length > MULTI_NAV_CACHE_MAX) {
         keys.sort(function (a, b) { return (multiNavCache[a].t || 0) - (multiNavCache[b].t || 0); });
-        keys.slice(0, keys.length - 280).forEach(function (k) { delete multiNavCache[k]; });
+        keys.slice(0, keys.length - MULTI_NAV_CACHE_MAX).forEach(function (k) { delete multiNavCache[k]; });
     }
     saveJson(MULTI_NAV_KEY, multiNavCache);
 }
@@ -771,11 +886,16 @@ function multiFmtMin(sec) {
     if (sec == null || !isFinite(sec)) return '不可达';
     return Math.round(sec / 60) + ' 分钟';
 }
+function multiFmtCost(sec) {
+    if (sec == null || !isFinite(sec)) return '不可达';
+    var m = Math.round(sec / 60 * 10) / 10;
+    return (m % 1 === 0 ? m.toFixed(0) : m.toFixed(1)) + ' 分钟';
+}
 
 function multiRenderResult(results, places) {
     var ranked = results.slice().sort(function (a, b) {
         if (a.fails !== b.fails) return a.fails - b.fails;
-        return a.actualTotal - b.actualTotal;
+        return a.weightedTotal - b.weightedTotal;
     });
     var box = document.getElementById('multiResult');
     if (!box) return;
@@ -789,8 +909,8 @@ function multiRenderResult(results, places) {
     var best = ranked[0];
     var bestHead = document.createElement('div');
     bestHead.className = 'multi-best';
-    bestHead.innerHTML = '最优出发点：<b>' + escapeHtml(best.cand.name) + '</b> · 合计 <b>' +
-        (best.fails ? (best.actualTotal > 0 ? Math.round(best.actualTotal / 60) + '+ 分钟' : '不可达') : multiFmtMin(best.actualTotal)) +
+    bestHead.innerHTML = '最优出发点：<b>' + escapeHtml(best.cand.name) + '</b> · 加权合计 <b>' +
+        (best.fails ? (best.weightedTotal > 0 ? multiFmtCost(best.weightedTotal) + '+' : '不可达') : multiFmtCost(best.weightedTotal)) +
         '</b> <span class="hint">（' + best.cand.lng.toFixed(5) + ', ' + best.cand.lat.toFixed(5) + '）</span>';
     card.appendChild(bestHead);
 
@@ -807,7 +927,7 @@ function multiRenderResult(results, places) {
         name.textContent = r.cand.name;
         var total = document.createElement('span');
         total.className = 'multi-res-total';
-        total.textContent = (r.fails ? (r.actualTotal > 0 ? Math.round(r.actualTotal / 60) + '+ 分钟' : '不可达') : multiFmtMin(r.actualTotal));
+        total.textContent = (r.fails ? (r.weightedTotal > 0 ? multiFmtCost(r.weightedTotal) + '+' : '不可达') : multiFmtCost(r.weightedTotal));
         head.appendChild(rank);
         head.appendChild(name);
         head.appendChild(total);
@@ -817,9 +937,16 @@ function multiRenderResult(results, places) {
             var tim = multiPlaceTiming(pl);
             var line = document.createElement('div');
             line.className = 'multi-res-part';
-            line.textContent = pl.name + '（' + (pl.dir === 'to' ? '到达' : '出发') + ' · ' +
-                tim.label + '）：' + (sec == null ? '不可达' : Math.round(sec / 60) + ' 分钟');
-            if (sec == null) line.className += ' multi-fail';
+            var text = pl.name + '（' + (pl.dir === 'to' ? '到达' : '出发') + ' · ' + tim.label + '）：';
+            if (sec == null) {
+                text += '不可达';
+                line.className += ' multi-fail';
+            } else {
+                var w = multiPlaceWeight(pl, sec);
+                text += multiFmtMin(sec);
+                if (w !== 1) text += ' × ' + w + ' = ' + multiFmtCost(sec * w);
+            }
+            line.textContent = text;
             item.appendChild(line);
         });
         card.appendChild(item);
@@ -828,7 +955,7 @@ function multiRenderResult(results, places) {
 
     if (window.map && window.AMap && AMap.Marker) {
         ranked.forEach(function (r, idx) {
-            var mins = r.fails ? (r.actualTotal > 0 ? Math.round(r.actualTotal / 60) + '+' : '不可达') : Math.round(r.actualTotal / 60);
+            var mins = r.fails ? (r.weightedTotal > 0 ? Math.round(r.weightedTotal / 60) + '+' : '不可达') : Math.round(r.weightedTotal / 60);
             var label = (idx === 0 ? '最优 ' : '候选 ' + (idx + 1) + ' ') + mins + '分';
             var marker = new AMap.Marker({
                 position: [r.cand.lng, r.cand.lat],
@@ -877,7 +1004,8 @@ function multiRun() {
     var places = multiPlaces.map(function (p) {
         return {
             id: p.id, name: p.name, lng: p.lng, lat: p.lat,
-            city: p.city || '', dir: p.dir, mode: p.mode, time: p.time
+            city: p.city || '', dir: p.dir, mode: p.mode, time: p.time,
+            weights: (p.weights || []).map(function (r) { return [Number(r[0]), Number(r[1])]; })
         };
     });
     var runId = ++multiRunSeq;
@@ -1019,7 +1147,7 @@ function multiRun() {
                 var cands = multiPickCandidates(distMaps, places, graph, walkMs, walkMax, verifyMax);
                 if (!cands.length) { multiEnd(runId, '没有找到可达候选点'); return; }
                 var results = cands.map(function (c) {
-                    return { cand: c, parts: [], fails: 0, actualTotal: 0 };
+                    return { cand: c, parts: [], fails: 0, actualTotal: 0, weightedTotal: 0 };
                 });
                 var totalTasks = results.length * places.length;
                 var taskDone = 0;
@@ -1033,11 +1161,11 @@ function multiRun() {
                         multiUpdateButtons();
                         var best = results.slice().sort(function (a, b) {
                             if (a.fails !== b.fails) return a.fails - b.fails;
-                            return a.actualTotal - b.actualTotal;
+                            return a.weightedTotal - b.weightedTotal;
                         })[0];
                         var msg = best && !best.fails
-                            ? '最优出发点：' + best.cand.name + '，合计约 ' + Math.round(best.actualTotal / 60) + ' 分钟'
-                            : '计算完成，但部分目的地未找到公交方案';
+                            ? '最优出发点：' + best.cand.name + '，加权合计 ' + multiFmtCost(best.weightedTotal)
+                            : '计算完成，但部分目的地未找到公交或步行方案';
                         toast(msg, 4500);
                         return;
                     }
@@ -1059,7 +1187,10 @@ function multiRun() {
                             if (!multiAlive(runId)) return;
                             res.parts.push(sec);
                             if (sec == null) res.fails++;
-                            else res.actualTotal += sec;
+                            else {
+                                res.actualTotal += sec;
+                                res.weightedTotal += sec * multiPlaceWeight(pl, sec);
+                            }
                             pi++;
                             taskDone++;
                             progressUpdate(taskDone, totalTasks, '导航复核');

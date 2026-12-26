@@ -140,6 +140,12 @@
     .multi-item-row { display: flex; align-items: center; gap: 6px; margin-top: 5px; }
     .multi-item-row select { flex: 1 1 0; min-width: 0; height: 28px; font-size: 12px; }
     .multi-item-row input[type=time] { flex: 0 0 86px; height: 28px; font-size: 12px; }
+    .multi-weight-head .hint { margin: 0; flex: 1; }
+    .multi-weight-head button { margin: 0; height: 24px; padding: 0 8px; font-size: 12px; flex: 0 0 auto; }
+    .multi-weight-rule { gap: 4px; color: #6b7280; font-size: 11px; }
+    .multi-weight-rule span { flex: 0 0 auto; white-space: nowrap; }
+    .multi-weight-rule input[type=number] { flex: 0 0 56px; height: 26px; font-size: 12px; padding: 2px 4px; }
+    .multi-weight-rule button { margin: 0; height: 24px; padding: 0 6px; font-size: 12px; flex: 0 0 auto; }
     .multi-result-card {
         margin-top: 8px; padding: 8px; border-radius: 6px;
         background: #f8fafc; border: 1px solid #e2e8f0;
