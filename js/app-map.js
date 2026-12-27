@@ -209,7 +209,7 @@ function loadAMap() {
             'AMap.StationSearch'
         ], initApp);
     };
-    _s.onerror = function () { toast('高德 JSAPI 加载失败，请检查 Key 与安全密钥', 5000); };
+    _s.onerror = function () { toast('高德 JSAPI 加载失败，请检查 Key 与安全密钥，以及网络连接', 5000); };
     document.head.appendChild(_s);
 }
 
