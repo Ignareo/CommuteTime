@@ -293,7 +293,8 @@ function updateActionStates() {
     // pois.js 在本文件之后加载：启动期第一次调用时 importRunning 还未声明，用 typeof 兜底。
     var importing = typeof importRunning !== 'undefined' && importRunning;
     var taskBusy = searchRunning || batchRunning || stationRunning || importing;
-    var anyBusy = taskBusy || circlePending > 0;
+    // multi-origin.js 在本文件之后加载，启动期首次调用用 typeof 兜底
+    var anyBusy = taskBusy || circlePending > 0 || (typeof multiRunning !== 'undefined' && multiRunning);
     var busyHint = '有任务正在进行，请稍候';
     setBtnState('addCircleBtn', anyBusy, anyBusy ? busyHint : '');
     setBtnState('retimeBtn', !circles.length || anyBusy, !circles.length ? '请先添加等时圈' : (anyBusy ? busyHint : ''));
@@ -923,6 +924,6 @@ function renderCompanySelects() {
     addOpt('dist', '按直线距离排序');
     var hasPrev = Array.from(sortSel.options).some(function (o) { return o.value === sortPrev; });
     sortSel.value = hasPrev ? sortPrev : 'max';
-    // 多目的地功能也从 ① 的起点列表取地点：新增/删除/恢复起点后同步刷新
-    if (typeof multiRenderCompanySelect === 'function') multiRenderCompanySelect();
+    // 多目的地功能也从 ① 的起点列表取地点：新增/删除/恢复起点后同步刷新（含每项「修改」下拉）
+    if (typeof multiRenderList === 'function') multiRenderList();
 }

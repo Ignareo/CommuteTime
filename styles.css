@@ -133,8 +133,8 @@
     }
     .multi-item-head { display: flex; align-items: center; gap: 6px; }
     .multi-name {
-        flex: 1; min-width: 0; font-size: 13px;
-        overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        flex: 1; min-width: 0; height: 26px; margin: 0; padding: 2px 6px;
+        font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     }
     .multi-item-head button { margin: 0; height: 24px; padding: 0 8px; font-size: 12px; flex: 0 0 auto; }
     .multi-item-row { display: flex; align-items: center; gap: 6px; margin-top: 5px; }

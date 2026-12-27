@@ -1,4 +1,4 @@
-/* ============ 多目的地最优出发点 ============
+/* ============ 多目的地公交地铁最优出发点 ============
  * 目标：在若干地点、各自方向与时刻的约束下，找公交/地铁总耗时最短的出发点。
  * 做法：① 每个地点周边检索 1 次站点 POI；② 合并站点途经线路，按线路缓存加载站序；
  *      ③ 建一张共享的站点-线路图，对每个地点做一次本地松弛；
@@ -152,20 +152,39 @@ function multiRenderCompanySelect() {
     if (prev && list.some(function (c) { return c.id === prev; })) sel.value = prev;
 }
 
+function multiHasPlaceAt(lng, lat, skip) {
+    return multiPlaces.some(function (p) {
+        return p !== skip && tpDist([p.lng, p.lat], [lng, lat]) < 15;
+    });
+}
+
 function multiAddFromCompany() {
     if (multiRunning) return;
     var sel = document.getElementById('multiCompanySel');
     var comp = sel && companies[sel.value];
     if (!comp || !comp.lnglat) { toast('请先在 ① 设置起点位置'); return; }
     var lng = comp.lnglat.lng, lat = comp.lnglat.lat;
-    var dup = multiPlaces.some(function (p) {
-        return tpDist([p.lng, p.lat], [lng, lat]) < 15;
-    });
-    if (dup) { toast('该起点已在多目的地列表中'); return; }
+    if (multiHasPlaceAt(lng, lat)) { toast('该起点已在多目的地列表中'); return; }
     multiAddPlace({
         name: comp.name, lng: lng, lat: lat,
         city: comp.city || cityName || ''
     });
+}
+
+/* 把已有目的地替换为 ① 中已设起点，保留其方向、时刻与权重规则 */
+function multiReplacePlaceWithCompany(p, comp) {
+    if (multiRunning || !comp || !comp.lnglat) return;
+    var lng = comp.lnglat.lng, lat = comp.lnglat.lat;
+    if (tpDist([p.lng, p.lat], [lng, lat]) < 15) return;
+    if (multiHasPlaceAt(lng, lat, p)) { toast('该起点已在多目的地列表中'); return; }
+    p.name = comp.name;
+    p.lng = lng;
+    p.lat = lat;
+    p.city = comp.city || cityName || '';
+    multiSavePlaces();
+    multiRenderList();
+    multiClearResult();
+    toast('已修改为：' + p.name);
 }
 
 function multiRenderList() {
@@ -186,10 +205,29 @@ function multiRenderList() {
 
         var head = document.createElement('div');
         head.className = 'multi-item-head';
-        var name = document.createElement('span');
-        name.className = 'multi-name';
-        name.textContent = p.name;
-        name.title = p.name + '（' + p.lng.toFixed(5) + ', ' + p.lat.toFixed(5) + '）';
+        // 目的地名字本身就是下拉框：首项固定为当前地点，其余为 ① 中已设起点
+        var nameSel = document.createElement('select');
+        nameSel.className = 'multi-name';
+        nameSel.title = '点击从 ① 起点位置选择地点替换当前目的地（保留方向、时刻与权重规则）';
+        var curOpt = document.createElement('option');
+        curOpt.value = 'cur';
+        curOpt.textContent = p.name;
+        curOpt.title = p.name + '（' + p.lng.toFixed(5) + ', ' + p.lat.toFixed(5) + '）';
+        nameSel.appendChild(curOpt);
+        ((typeof companyList === 'function') ? companyList() : []).forEach(function (c) {
+            if (!c.lnglat || tpDist([p.lng, p.lat], [c.lnglat.lng, c.lnglat.lat]) < 15) return;
+            var opt = document.createElement('option');
+            opt.value = c.id;
+            opt.textContent = c.name;
+            opt.title = c.name + '（' + c.lnglat.lng.toFixed(5) + ', ' + c.lnglat.lat.toFixed(5) + '）';
+            nameSel.appendChild(opt);
+        });
+        nameSel.disabled = multiRunning || nameSel.options.length === 1;
+        nameSel.onchange = function () {
+            var id = nameSel.value;
+            if (id !== 'cur' && !multiRunning) multiReplacePlaceWithCompany(p, companies[id]);
+            nameSel.value = 'cur';
+        };
         var del = document.createElement('button');
         del.type = 'button';
         del.className = 'ghost';
@@ -201,7 +239,7 @@ function multiRenderList() {
             multiRenderList();
             multiClearResult();
         };
-        head.appendChild(name);
+        head.appendChild(nameSel);
         head.appendChild(del);
         item.appendChild(head);
 
@@ -218,6 +256,7 @@ function multiRenderList() {
         });
         dirSel.value = p.dir;
         dirSel.onchange = function () {
+            if (multiRunning) return;
             p.dir = dirSel.value;
             multiSavePlaces();
             multiClearResult();
@@ -241,6 +280,7 @@ function multiRenderList() {
             : ((TP_DEPART_PRESET[p.mode] && TP_DEPART_PRESET[p.mode].hm) || p.time);
         timeInp.title = '任意分钟时刻（修改后自动切换为自定义工作日/周末）';
         timeSel.onchange = function () {
+            if (multiRunning) return;
             var oldMode = p.mode;
             p.mode = timeSel.value;
             if (p.mode !== 'now' && !TP_DEPART_PRESET[p.mode]) p.mode = 'wd-am';
@@ -260,6 +300,7 @@ function multiRenderList() {
             multiClearResult();
         };
         timeInp.onchange = function () {
+            if (multiRunning) return;
             var hm = tpNormalizeHm(timeInp.value);
             if (!hm) {
                 timeInp.value = p.mode === 'now'
@@ -334,6 +375,7 @@ function multiRenderList() {
             delW.textContent = '✕';
             delW.title = '删除该权重规则';
             function applyWeightRule() {
+                if (multiRunning) return;
                 var mn = Number(minInp.value), val = Number(wInp.value);
                 if (!isFinite(mn) || mn < 0 || !isFinite(val) || val < 0) {
                     toast('阈值和权重需为非负数字');
@@ -370,8 +412,8 @@ function multiUpdateButtons() {
         var el = document.getElementById(id);
         if (el) el.disabled = multiRunning;
     });
-    var sel = document.getElementById('multiCompanySel');
-    if (sel) sel.disabled = multiRunning || !(typeof companyList === 'function' && companyList().length);
+    multiRenderList();
+    if (typeof updateActionStates === 'function') updateActionStates();
 }
 
 function multiAddPlace(place) {
@@ -982,7 +1024,7 @@ function multiCancelRun() {
     multiRunning = false;
     progressHide();
     multiUpdateButtons();
-    toast('已取消多目的地计算');
+    toast('已取消多目的地公交地铁计算');
 }
 
 function multiEnd(runId, msg) {
@@ -1017,7 +1059,7 @@ function multiRun() {
     }
     multiUpdateButtons();
     multiClearResult();
-    progressShow('多目的地：检索周边站点（0/' + places.length + '）…', function () {
+    progressShow('多目的地公交地铁：检索周边站点（0/' + places.length + '）…', function () {
         multiCancelRun();
     });
 
@@ -1156,9 +1198,6 @@ function multiRun() {
                     if (!multiAlive(runId)) return;
                     if (ri >= results.length) {
                         multiRenderResult(results, places);
-                        multiRunning = false;
-                        progressHide();
-                        multiUpdateButtons();
                         var best = results.slice().sort(function (a, b) {
                             if (a.fails !== b.fails) return a.fails - b.fails;
                             return a.weightedTotal - b.weightedTotal;
@@ -1166,7 +1205,7 @@ function multiRun() {
                         var msg = best && !best.fails
                             ? '最优出发点：' + best.cand.name + '，加权合计 ' + multiFmtCost(best.weightedTotal)
                             : '计算完成，但部分目的地未找到公交或步行方案';
-                        toast(msg, 4500);
+                        multiEnd(runId, msg);
                         return;
                     }
                     var res = results[ri];
@@ -1222,5 +1261,5 @@ function multiRun() {
     }
     if (runBtn) runBtn.onclick = multiRun;
     if (clearBtn) clearBtn.onclick = multiClearAll;
-    multiRenderList();
+    multiUpdateButtons();
 })();
