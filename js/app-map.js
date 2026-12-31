@@ -134,6 +134,8 @@ function applyDeepLink() {
         if (!confirm('该分享链接包含 ' + builds.length + ' 个等时圈，打开后将逐个重建。\n' +
             '实时圈/精确圈会消耗高德配额。现在开始吗？')) return true;
         var dl = { aborted: false, finished: false, idx: 0 };
+        var beforeIds = {};
+        circles.forEach(function (c) { beforeIds[c.id] = true; });
         var cancelBtn = document.getElementById('progCancel');
         var cancelText = cancelBtn.textContent;
         cancelBtn.textContent = '取消全部';
@@ -146,8 +148,10 @@ function applyDeepLink() {
             if (aborted || qs.get('intersect') !== '1' || builds.length < 2) return;
             var tries = 0;
             var iv = setInterval(function () {
-                var ready = circles.filter(function (c) { return c.polygons && c.polygons.length; }).length;
-                if (ready >= builds.length || ++tries > 60) {
+                var ready = circles.filter(function (c) {
+                    return !beforeIds[c.id] && c.polygons && c.polygons.length;
+                }).length;
+                if (ready >= builds.length || ++tries > 120) {
                     clearInterval(iv);
                     document.getElementById('onlyIntersect').checked = true;
                     intersectOnly = true;

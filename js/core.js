@@ -45,14 +45,15 @@ var RIDE_SPEED = 9;     // 近似骑行圈配速 km/h，config.yaml ride_speed �
 function parseMapView(centerStr, zoomStr) {
     if (centerStr) {
         var parts = centerStr.split(',').map(function (s) { return parseFloat(s.trim()); });
-        if (parts.length === 2 && !isNaN(parts[0]) && !isNaN(parts[1])) {
+        if (parts.length === 2 && isFinite(parts[0]) && Math.abs(parts[0]) <= 180 &&
+            isFinite(parts[1]) && Math.abs(parts[1]) <= 90) {
             MAP_CENTER = parts;
             mapViewConfigured = true;
         }
     }
     if (zoomStr) {
         var z = parseInt(zoomStr, 10);
-        if (!isNaN(z)) { MAP_ZOOM = z; mapViewConfigured = true; }
+        if (isFinite(z) && z >= 2 && z <= 20) { MAP_ZOOM = z; mapViewConfigured = true; }
     }
 }
 

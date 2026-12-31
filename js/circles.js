@@ -311,7 +311,7 @@ function onRetimeSelected() {
     sels = sels.filter(function (c) { return c.minutes !== m; });
     if (!sels.length) { toast('选中圈已经是 ' + m + ' 分钟'); return; }
     if (!confirm('将把选中的 ' + sels.length + ' 个圈改为 ' + m + ' 分钟。\n' +
-        '重建会清空圈内检索结果；若中途失败会保留原圈。\n确定继续？')) return;
+        '候选地点与通勤结果会保留；若中途失败会保留原圈。\n确定继续？')) return;
     toast('正在重建 ' + sels.length + ' 个圈为 ' + m + ' 分钟…', 4000);
     rebuildSelected(sels, function (old, done) {
         // 改时长是重建同一个圈：时段与步行上限都沿用原圈，不被当前选择器改掉

@@ -84,7 +84,12 @@ function exportCSV() {
         rows.push(row);
     });
     var csv = '\ufeff' + rows.map(function (r) {
-        return r.map(function (v) { return '"' + String(v).replace(/"/g, '""') + '"'; }).join(',');
+        return r.map(function (v) {
+            var s = String(v == null ? '' : v);
+            // Excel/WPS 会把 = + - @ 等开头的文本当公式执行；数值列（含负经纬度）保持原样
+            if (typeof v === 'string' && /^[=+\-@\t\r]/.test(s)) s = "'" + s;
+            return '"' + s.replace(/"/g, '""') + '"';
+        }).join(',');
     }).join('\r\n');
     downloadFile(csv, '候选地点通勤结果.csv', 'text/csv');
     toast('已导出 CSV（' + list.length + ' 条）');
@@ -338,7 +343,7 @@ function parseLegacyState(raw) {
 }
 
 function restoreState() {
-    var raw = localStorage.getItem('house_tool_state');
+    var raw = safeLocalGet('house_tool_state');
     var backup = safeLocalGet('house_tool_state_corrupt');
     var state = loadJson('house_tool_state', null);
     var recovered = false, cleaned = false;
