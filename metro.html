@@ -297,7 +297,22 @@ function parseYAML(text) {
         var idx = line.indexOf(':');
         if (idx < 0 || line.trim().startsWith('#')) return;
         var key = line.slice(0, idx).trim();
-        var val = line.slice(idx + 1).trim();
+        // 行尾注释只在引号外才切开：带引号的值里可以合法出现 #（如 token）
+        var raw = line.slice(idx + 1), val = '', quote = '';
+        for (var i = 0; i < raw.length; i++) {
+            var ch = raw.charAt(i);
+            if (quote) {
+                val += ch;
+                if (ch === quote) quote = '';
+            } else if (ch === '"' || ch === "'") {
+                quote = ch; val += ch;
+            } else if (ch === '#') {
+                break;
+            } else {
+                val += ch;
+            }
+        }
+        val = val.trim();
         if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
             val = val.slice(1, -1);
         }
@@ -325,9 +340,14 @@ function parseMapView(centerStr, zoomStr) {
     }
 }
 
+/* 隐私模式/禁用存储时读取抛异常不能中断启动链，视为「没有本机保存值」 */
+function safeLocalGet(key) {
+    try { return localStorage.getItem(key); } catch (e) { return null; }
+}
+
 function initKeys(cfgKey, cfgCode) {
-    var storedKey = localStorage.getItem('amap_key') || '';
-    var storedCode = localStorage.getItem('amap_code') || '';
+    var storedKey = safeLocalGet('amap_key') || '';
+    var storedCode = safeLocalGet('amap_code') || '';
     AMAP_KEY = storedKey || cfgKey || '';
     AMAP_CODE = storedCode || cfgCode || '';
 
@@ -341,8 +361,13 @@ function initKeys(cfgKey, cfgCode) {
 
 function saveKeys(k, c) {
     if (!k || !c) { toast('Key 和安全密钥都要填写'); return false; }
-    localStorage.setItem('amap_key', k);
-    localStorage.setItem('amap_code', c);
+    try {
+        localStorage.setItem('amap_key', k);
+        localStorage.setItem('amap_code', c);
+    } catch (e) {
+        toast('保存失败：浏览器存储不可用，请检查隐私模式或存储空间', 5000);
+        return false;
+    }
     location.reload();
     return true;
 }
@@ -548,10 +573,11 @@ function parseHash() {
     var h = location.hash || '';
     var cm = /[#&]city=([^&]+)/.exec(h);
     var om = /[#&]origin=([^&]+)/.exec(h);
-    return {
-        city: cm ? decodeURIComponent(cm[1]) : '',
-        origin: om ? decodeURIComponent(om[1]) : ''
-    };
+    function decodePart(m) {
+        if (!m) return '';
+        try { return decodeURIComponent(m[1]); } catch (e) { return ''; }
+    }
+    return { city: decodePart(cm), origin: decodePart(om) };
 }
 
 function originUrl(gid) {  // gid 为 null 时只保留城市（回全城视图）
