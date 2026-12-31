@@ -1121,9 +1121,9 @@ function renderRankTable() {
         }
         // 序号：有过滤时用过滤后位置；无过滤时用全城口径 rank
         var num = hasFilter ? (i + 1) : (g.rank != null ? g.rank : (i + 1));
-        tr.innerHTML = '<td>' + num + '</td>' +
+        tr.innerHTML = '<td>' + escapeHtml(num) + '</td>' +
             '<td><b>' + escapeHtml(g.name) + '</b></td>' +
-            '<td><span class="badge ' + badgeCls + '">' + avgTxt + '</span></td>' +
+            '<td><span class="badge ' + badgeCls + '">' + escapeHtml(avgTxt) + '</span></td>' +
             '<td class="lines">' + escapeHtml((g.lines || []).join(' / ')) + '</td>' +
             '<td><button class="row-go" title="查看单站视图" aria-label="查看 ' + escapeHtml(g.name) + ' 单站视图">›</button></td>';
         tr.onclick = function () { highlightStation(g); };
@@ -1313,7 +1313,7 @@ function renderOriginPanel(g, rowsData) {
             div.setAttribute('role', 'button');
             var badgeCls = it.mins <= 15 ? 'dg' : it.mins <= 30 ? 'g' : it.mins <= 45 ? 'y' : it.mins <= 60 ? 'o' : 'r';
             div.innerHTML = '<span class="label"><b>' + escapeHtml(gg.name) + '</b> <span style="font-size:11px;color:#6b7280">' + escapeHtml((gg.lines || []).join('/')) + '</span></span>' +
-                '<span class="mins"><span class="badge ' + badgeCls + '">' + it.mins + ' 分钟</span></span>';
+                '<span class="mins"><span class="badge ' + badgeCls + '">' + escapeHtml(it.mins) + ' 分钟</span></span>';
             var locate = function () {
                 if (!map) return;
                 panToVisible(gg.lng, gg.lat);
