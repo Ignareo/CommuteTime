@@ -887,13 +887,21 @@ function renderChips() {
         div.className = 'chip';
         div.style.background = '#f9fafb';
         div.style.border = '1px solid #e5e7eb';
-        var coord = (c.lnglat && isFinite(c.lnglat.lng) && isFinite(c.lnglat.lat))
+        var valid = !!(c.lnglat && isFinite(c.lnglat.lng) && isFinite(c.lnglat.lat));
+        var coord = valid
             ? ' <span class="coord">' + Number(c.lnglat.lng).toFixed(4) + ', ' + Number(c.lnglat.lat).toFixed(4) + '</span>'
             : '';
         div.innerHTML = '<span class="dot" style="background:' + chipColors[idx % chipColors.length] + '"></span>' +
             '<span>📍 <b>' + escapeHtml(c.name) + '</b>' + coord + '</span>' +
             '<button type="button" class="x" aria-label="删除起点 ' + escapeHtml(c.name) + '">✕</button>';
-        div.querySelector('.x').onclick = function () { removeCompany(c.id); };
+        if (valid) {
+            div.title = '点击定位到该起点';
+            div.onclick = function () { map.panTo(c.lnglat); };
+        }
+        div.querySelector('.x').onclick = function (e) {
+            e.stopPropagation();
+            removeCompany(c.id);
+        };
         box.appendChild(div);
     });
     if (!list.length) {
