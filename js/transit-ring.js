@@ -679,8 +679,8 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
     }
 
     /* 首末班：etime/stime 是高德 LineSearch 返回的线路运营时刻（HH:mm 或 HHmm）。
-     * 出发时刻已过末班（或早于首班、模型又没计入等待）时整条线跳过，
-     * 否则夜间圈会把已停运线路画成可达。跨零点运营（first > last）按两段判断。 */
+     * 按实际登车时刻判断（含接驳、候车与站台步行），夜间换乘不能用起点出发时刻
+     * 代替；跨零点运营（first > last）按两段判断。 */
     function tpClockMin(s) {
         var t = String(s || '').trim();
         var m = /^(\d{1,2}):(\d{2})/.exec(t) || /^(\d{3,4})$/.exec(t);
@@ -689,17 +689,17 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         var v = +m[1];
         return Math.floor(v / 100) * 60 + (v % 100);
     }
-    function tpServiceOpen(rt) {
+    function tpServiceOpen(rt, boardMin) {
         var first = tpClockMin(rt.stime), last = tpClockMin(rt.etime);
         if (!isFinite(first) && !isFinite(last)) return true;   // 无时刻数据，不限制
-        // wait 是秒，departMin 是分钟：统一成分钟后比较
-        var waitMin = (Number(rt.wait) || 0) / 60;
+        var t = isFinite(boardMin) ? boardMin : departMin;
+        t = ((t % 1440) + 1440) % 1440;
         if (isFinite(first) && isFinite(last) && first > last) {
-            // 跨零点运营：23:00–00:30 这类，出发落在两段任一段内即可
-            return departMin >= first - waitMin || departMin <= last + waitMin;
+            // 跨零点运营：23:00–00:30 这类，登车落在两段任一段内即可
+            return t >= first || t <= last;
         }
-        if (isFinite(first) && departMin + waitMin < first) return false;
-        if (isFinite(last) && departMin + waitMin > last) return false;
+        if (isFinite(first) && t < first) return false;
+        if (isFinite(last) && t > last) return false;
         return true;
     }
 
@@ -709,7 +709,6 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
         var baseScale = accessScale(node);
         for (var r = 0; r < list.length; r++) {
             var rt = list[r];
-            if (!tpServiceOpen(rt)) continue;
             /* 乘车系数：有逐线因子就用它；没有时——该线速度已经由导航反算过（learned）
              * 就不再乘接驳系数，速度本身是校准过的，再乘 p60 等于把真实值又拉慢 50%
              * （实测 18 号线 26.9km/h × 1.5 ≈ 14km/h，60 分钟圈因此硬生生少 6 站）；
@@ -725,6 +724,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                 // 候车由 buildRoutes 保证是有限数（学到的逐线值或该制式先验），不必再兜底
                 var t0 = sec + rt.wait * waitScale + board;
                 if (t0 >= horizonSec) continue;
+                if (!tpServiceOpen(rt, departMin + t0 / 60)) continue;
                 for (var j = i + 1; j < rt.keys.length; j++) {
                     // 逐站罚时含终点站停站，但下车那一刻不计这站；每趟车减一次 dwell
                     var ride = Math.max(0, rt.cum[j] - rt.cum[i] - (rt.dwell || 0));
