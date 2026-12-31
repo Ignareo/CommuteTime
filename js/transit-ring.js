@@ -361,7 +361,7 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
             isSuccess: function (s, r) { return s === 'complete' && !!(r && r.poiList && r.poiList.pois); },
             onDone: function (st, result) {
                 if (aborted()) { terminate(true); return; }
-                var pois = (st === 'success' && result.poiList && result.poiList.pois) || [];
+                var pois = (st === 'success' && result && result.poiList && result.poiList.pois) || [];
                 var beforeNodes = Object.keys(nodes).length;
                 var fresh = pois.length ? absorbPois(pois) : 0;
                 if (!isBus && st === 'success' && pois.length) {
@@ -396,8 +396,11 @@ function buildTransitPreciseRing(comp, mode, minutes, onProgress, onDone, ctrl) 
                         r: Math.max(TP_AREA_COVER_MIN, Math.min(rad, cover))
                     });
                 }
-                n0.known = true;
-                n0.areaTried = true;
+                // error（配额/网络/超时）不能记为已查，否则该枢纽后续补查会被永久跳过
+                if (st !== 'error') {
+                    n0.known = true;
+                    n0.areaTried = true;
+                }
                 cb();
             }
         });
