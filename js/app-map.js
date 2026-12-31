@@ -779,6 +779,7 @@ function initApp() {
         reader.readAsText(f);
     };
 
+    initOriginDisplay();
     // 几何缓存先于恢复/深链接加载，使其重建时可直接命中
     loadGeomCache();
     // 深链接（?point=lng,lat&run=1…）优先于本地保存的方案
@@ -788,6 +789,37 @@ function initApp() {
 }
 
 /* ============ 起点位置（任意多个） ============ */
+/* ① 的两个显示开关：名字标签与地图点位独立控制，状态跨会话保存 */
+var ORIGIN_LABEL_KEY = 'house_tool_origin_label';
+var ORIGIN_MARKER_KEY = 'house_tool_origin_marker';
+function originLabelContent(name) {
+    return document.getElementById('originLabelChk').checked ? '📍 ' + escapeHtml(name) : '';
+}
+function applyOriginDisplay(comp) {
+    if (!comp || !comp.marker) return;
+    if (document.getElementById('originMarkerChk').checked) {
+        comp.marker.show();
+        comp.marker.setOptions({ label: { content: originLabelContent(comp.name), direction: 'top' } });
+    } else {
+        comp.marker.hide();
+    }
+}
+function initOriginDisplay() {
+    var labelChk = document.getElementById('originLabelChk');
+    var markerChk = document.getElementById('originMarkerChk');
+    labelChk.checked = safeLocalGet(ORIGIN_LABEL_KEY) !== '0';
+    markerChk.checked = safeLocalGet(ORIGIN_MARKER_KEY) !== '0';
+    function onToggle() {
+        try {
+            localStorage.setItem(ORIGIN_LABEL_KEY, labelChk.checked ? '1' : '0');
+            localStorage.setItem(ORIGIN_MARKER_KEY, markerChk.checked ? '1' : '0');
+        } catch (e) { /* ignore */ }
+        companyList().forEach(applyOriginDisplay);
+    }
+    labelChk.onchange = onToggle;
+    markerChk.onchange = onToggle;
+}
+
 function addCompany(lnglat, name, skipSave, keepId, opts) {
     companySeq++;
     var id = (keepId != null) ? keepId : ('S' + companySeq);
@@ -801,10 +833,11 @@ function addCompany(lnglat, name, skipSave, keepId, opts) {
     var knownCity = (opts && typeof opts.city === 'string') ? opts.city : '';
     var marker = new AMap.Marker({
         map: map, position: lnglat, zIndex: 200,
-        label: { content: '📍 ' + escapeHtml(name), direction: 'top' }
+        label: { content: originLabelContent(name), direction: 'top' }
     });
     var item = { id: id, seq: seq, name: name, lnglat: lnglat, marker: marker, city: knownCity };
     companies[id] = item;
+    applyOriginDisplay(item);
     renderChips();
     renderCompanySelects();
     if (!cityName && knownCity) cityName = knownCity;

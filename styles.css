@@ -23,6 +23,8 @@
     }
     #keyIssueDismissBtn[hidden] { display: none; }
     h2 { font-size: 13px; color: #374151; margin: 14px 0 6px; }
+    .head-row-inline { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .head-row-inline label { font-size: 11px; color: #6b7280; cursor: pointer; display: inline-flex; align-items: center; gap: 3px; }
     section { border-bottom: 1px dashed #e5e7eb; padding-bottom: 12px; }
     input[type=text], input[type=number], input[type=file], select, textarea {
         width: 100%; border: 1px solid #d1d5db; border-radius: 5px;
