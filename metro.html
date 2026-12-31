@@ -1228,7 +1228,7 @@ function drawOriginView(g, rowsData) {
         zIndex: 140,
         content: '<div class="origin-dot"></div>',
         offset: new AMap.Pixel(-11, -11),
-        label: { content: '🚩 ' + g.name, direction: 'top' }
+        label: { content: '🚩 ' + escapeHtml(g.name), direction: 'top' }
     });
 
     // 等值圈：15/30/45/60 分钟四档，凸包 + 12% 外扩

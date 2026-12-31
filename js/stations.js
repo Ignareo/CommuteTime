@@ -578,7 +578,7 @@ function ensureStationInfoWindow() {
 function openStationBadgeInfo(st, subtitle, emptyText) {
     var iw = ensureStationInfoWindow();
     var badges = st.lines.map(function (l) {
-        return '<span class="badge" style="background:' + (l.color || '#6b7280') + '">' + escapeHtml(l.name) + '</span>';
+        return '<span class="badge" style="background:' + escapeHtml(l.color || '#6b7280') + '">' + escapeHtml(l.name) + '</span>';
     }).join('');
     iw.setContent(
         '<div style="font-size:13px;padding:4px 6px;max-width:280px">' +
@@ -705,7 +705,7 @@ function showStationLineInfo(line, at) {
     var pos = at || g.path[Math.floor(g.path.length / 2)];
     iw.setContent(
         '<div style="font-size:13px;padding:4px 6px;max-width:280px">' +
-        '<b style="color:' + (line.color || '#111827') + '">' + escapeHtml(g.name) + '</b><br>' +
+        '<b style="color:' + escapeHtml(line.color || '#111827') + '">' + escapeHtml(g.name) + '</b><br>' +
         '<span style="font-size:12px;color:#6b7280">' + escapeHtml(g.start || '') + (g.start && g.end ? ' → ' : '') + escapeHtml(g.end || '') +
         (g.via ? ' · 途经 ' + g.via + ' 站' : '') + '</span>' +
         '</div>'
