@@ -44,6 +44,12 @@
     .row > * { flex: 1; }
     .row > button, .row > label { flex: 0 0 auto; }
     .hint { font-size: 12px; color: #6b7280; line-height: 1.6; margin: 4px 0; }
+    input[type=checkbox] { width: auto; height: auto; margin: 0; }
+    .chk-label { flex: 0 0 auto; display: flex; align-items: center; gap: 4px; font-size: 12px; color: #374151; }
+    .chk-label.nowrap { white-space: nowrap; }
+    .chk-label.hint { color: #6b7280; }
+    .chk-label.chk-grow { flex: 1 1 auto; }
+    .row.wrap-gap { margin-top: 6px; flex-wrap: wrap; }
     .chip {
         display: flex; align-items: center; gap: 6px; border-radius: 6px;
         padding: 5px 10px; font-size: 13px; margin-top: 4px; cursor: pointer;

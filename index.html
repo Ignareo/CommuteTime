@@ -32,8 +32,8 @@
         <section>
             <div class="head-row-inline">
                 <h2>① 起点位置</h2>
-                <label><input type="checkbox" id="originLabelChk" checked style="width:auto;height:auto;margin:0"> 显示起点名字</label>
-                <label><input type="checkbox" id="originMarkerChk" checked style="width:auto;height:auto;margin:0"> 显示起点位置</label>
+                <label><input type="checkbox" id="originLabelChk" checked> 显示起点名字</label>
+                <label><input type="checkbox" id="originMarkerChk" checked> 显示起点位置</label>
             </div>
             <input type="text" id="companyInput" placeholder="输入地址或点击地图">
             <div id="chipBox"></div>
@@ -48,21 +48,21 @@
             <h2>② 附近车站线路</h2>
             <div class="row" style="flex-wrap:wrap">
                 <select id="stationCompany" style="flex:0 0 100px" title="选择要分析的起点"></select>
-                <label class="hint" style="flex:0 0 auto">步行 ≤</label>
+                <label class="hint">步行 ≤</label>
                 <input type="number" id="stationWalkMin" min="1" max="30" value="10" style="flex:0 0 60px">
-                <label class="hint" style="flex:0 0 auto">分钟</label>
+                <label class="hint">分钟</label>
                 <button id="stationSearchBtn" title="按真实步行路径找出起点可达的公交站与地铁站，并画出途经线路">查附近车站</button>
             </div>
             <div id="stationWalkChips"></div>
             <div class="row" style="margin-top:4px;flex-wrap:wrap">
-                <label class="hint" style="flex:0 0 auto;display:flex;align-items:center;gap:4px;white-space:nowrap">
-                    <input type="checkbox" id="stationBusChk" checked style="width:auto;height:auto;margin:0"> 公交
+                <label class="hint chk-label nowrap">
+                    <input type="checkbox" id="stationBusChk" checked> 公交
                 </label>
-                <label class="hint" style="flex:0 0 auto;display:flex;align-items:center;gap:4px;white-space:nowrap">
-                    <input type="checkbox" id="stationMetroChk" checked style="width:auto;height:auto;margin:0"> 地铁
+                <label class="hint chk-label nowrap">
+                    <input type="checkbox" id="stationMetroChk" checked> 地铁
                 </label>
-                <label class="hint" style="flex:0 0 auto;display:flex;align-items:center;gap:4px;white-space:nowrap">
-                    <input type="checkbox" id="stationStopChk" checked style="width:auto;height:auto;margin:0"> 途经站
+                <label class="hint chk-label nowrap">
+                    <input type="checkbox" id="stationStopChk" checked> 途经站
                 </label>
                 <button id="stationFitBtn" class="ghost" style="margin-left:auto" title="把视野缩放至全部线路范围">全览线路</button>
                 <button id="clearStationsBtn" class="ghost" title="移除地图上的车站与线路">清空</button>
@@ -87,26 +87,26 @@
                 </select>
                 <input type="number" id="minutes" min="1" max="120" value="30" style="flex:0 0 64px">
             </div>
-            <div class="row" id="transitDataRow" style="margin-top:6px;flex-wrap:wrap">
+            <div class="row wrap-gap" id="transitDataRow">
                 <select id="transitDataMode" style="flex:1 1 100%" title="公交/地铁等时圈的数据源">
                     <option value="legacy">公交/地铁：高德到达圈（快，路网较旧）</option>
                     <option value="precise">公交/地铁：实时线网逐站推算（慢，可到 120 分钟）</option>
                 </select>
-                <label style="flex:0 0 auto;font-size:12px;color:#374151;display:flex;align-items:center;gap:4px;white-space:nowrap" title="实时线网圈：下车后从车站继续步行的距离上限（直线半径，米）。超过硬上限会被自动卡住。改动仅对新建或刷新的圈生效，已有圈不自动重算。">
+                <label class="chk-label nowrap" title="实时线网圈：下车后从车站继续步行的距离上限（直线半径，米）。超过硬上限会被自动卡住。改动仅对新建或刷新的圈生效，已有圈不自动重算。">
                     下车后步行上限
                     <input type="number" id="stationWalkMax" min="120" max="2000" step="50" style="flex:0 0 76px"> 米
                 </label>
-                <label id="reverseChkWrap" style="flex:0 0 auto;font-size:12px;color:#374151;display:flex;align-items:center;gap:4px;white-space:nowrap" title="反向等时圈：把此起点位置作为终点，计算其他地点在设定时间内到达该地点的范围；所有公交/地铁导航方向都会反过来。仅实时线网圈支持。">
-                    <input type="checkbox" id="reverseChk" style="width:auto;height:auto;margin:0"> 反向（到达此处）
+                <label id="reverseChkWrap" class="chk-label nowrap" title="反向等时圈：把此起点位置作为终点，计算其他地点在设定时间内到达该地点的范围；所有公交/地铁导航方向都会反过来。仅实时线网圈支持。">
+                    <input type="checkbox" id="reverseChk"> 反向（到达此处）
                 </label>
             </div>
             <div class="row" id="extraLineRow" style="margin-top:6px;display:none">
                 <input type="text" id="extraLineInput" placeholder="补充线路，如 成都:S3资阳线" style="flex:1 1 100px" title="实时圈补查编号线以外的小众线路：填「城市:线路名」；线路名查不到时用「城市:线路名=查询名」指定 LineSearch 请求串。仅对新建/刷新的圈生效，已有圈不自动重算。">
-                <button id="extraLineBtn" class="ghost" style="flex:0 0 auto" title="加入这条线路">＋</button>
+                <button id="extraLineBtn" class="ghost" title="加入这条线路">＋</button>
             </div>
             <div class="hint" id="extraLineList" style="display:none"></div>
             <div class="row" id="departRow" style="margin-top:6px;display:none">
-                <label style="flex:1 1 auto;font-size:12px;color:#374151;display:flex;align-items:center;gap:4px" title="实时线网圈的出发时段。选「现在出发」按调用时刻规划；选固定时段或自定义时刻则用换乘接口的出发时间参数（leaveAt）钉在该时刻，可精确到分钟。改动仅对新建或刷新的圈生效，已有圈不自动重算。">
+                <label class="chk-label chk-grow" title="实时线网圈的出发时段。选「现在出发」按调用时刻规划；选固定时段或自定义时刻则用换乘接口的出发时间参数（leaveAt）钉在该时刻，可精确到分钟。改动仅对新建或刷新的圈生效，已有圈不自动重算。">
                     出发时段
                     <select id="departMode" style="flex:1"></select>
                     <input type="time" id="departTime" step="60" style="flex:0 0 92px;display:none" title="自定义出发时刻（1 分钟粒度）">
@@ -114,24 +114,24 @@
             </div>
             <div id="minChips"></div>
             <button id="addCircleBtn">＋ 添加等时圈</button>
-            <div class="row" style="margin-top:6px;flex-wrap:wrap">
-                <label style="flex:0 0 auto;font-size:12px;color:#374151;display:flex;align-items:center;gap:4px;white-space:nowrap">
-                    <input type="checkbox" id="preciseChk" style="width:auto;height:auto;margin:0"> 精确路网圈（步行/骑行）
+            <div class="row wrap-gap">
+                <label class="chk-label nowrap">
+                    <input type="checkbox" id="preciseChk"> 精确路网圈（步行/骑行）
                 </label>
                 <span class="info-icon" id="preciseInfo" tabindex="0" title="精确路网圈说明">ⓘ
                     <span class="info-tip">精确圈沿真实路径逐方向二分边界（约 200 次调用、30~60 秒，更准）；不勾选按默认配速画直线近似圈，秒出。</span>
                 </span>
             </div>
             <div id="circleList"></div>
-            <div class="row" style="margin-top:6px;flex-wrap:wrap">
-                <label class="hint" style="flex:0 0 auto;display:flex;align-items:center;gap:4px;white-space:nowrap" title="在地图上标出所有已勾选等时圈内部孔洞的面积；只影响显示，不重算几何">
-                    <input type="checkbox" id="holeAreaChk" style="width:auto;height:auto;margin:0"> 显示选中圈孔洞面积
+            <div class="row wrap-gap">
+                <label class="hint chk-label nowrap" title="在地图上标出所有已勾选等时圈内部孔洞的面积；只影响显示，不重算几何">
+                    <input type="checkbox" id="holeAreaChk"> 显示选中圈孔洞面积
                 </label>
                 <span id="holeAreaInfo" class="hint" style="flex:1;margin:0;text-align:right"></span>
             </div>
             <details style="margin-top:8px">
                 <summary>高级：批量改时长 · 刷新选中圈 · 更换颜色 · 交集独有部分 · 导出</summary>
-                <div class="row" style="margin-top:6px;flex-wrap:wrap">
+                <div class="row wrap-gap">
                     <button id="selectAllBtn" class="ghost">全选 / 全不选</button>
                     <input type="number" id="batchMinutes" min="1" max="120" placeholder="分钟" style="flex:0 0 70px">
                     <button id="retimeBtn" class="ghost">选中圈改为该时长</button>
@@ -191,16 +191,16 @@
                 <button id="clearPoiBtn" class="warn" style="margin-left:auto" title="清空全部候选地点">清空</button>
             </div>
             <div class="row" style="margin-top:4px">
-                <label class="hint" style="flex:1 1 auto;display:flex;align-items:center;gap:4px" title="批量算通勤的出发时段（与 ③ 的实时圈共用同一设置）。选固定时段或自定义时刻时换乘查询按该时刻规划，可精确到分钟，结果不再随点击时刻漂移。">
+                <label class="hint chk-label chk-grow" title="批量算通勤的出发时段（与 ③ 的实时圈共用同一设置）。选固定时段或自定义时刻时换乘查询按该时刻规划，可精确到分钟，结果不再随点击时刻漂移。">
                     出发时段
                     <select id="commuteDepartMode" style="flex:1"></select>
                     <input type="time" id="commuteDepartTime" step="60" style="flex:0 0 92px;display:none" title="自定义出发时刻（1 分钟粒度）">
                 </label>
             </div>
             <div class="row" style="margin-top:8px">
-                <label class="hint" style="flex:0 0 auto">最长通勤 ≤</label>
+                <label class="hint">最长通勤 ≤</label>
                 <input type="number" id="filterMax" min="0" placeholder="不限" style="flex:0 0 64px">
-                <label class="hint" style="flex:0 0 auto">分钟</label>
+                <label class="hint">分钟</label>
                 <select id="sortBy">
                     <option value="max">按最长通勤排序</option>
                     <option value="dist">按直线距离排序</option>
