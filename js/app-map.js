@@ -62,119 +62,144 @@ function shareLink() {
 function applyDeepLink() {
     var qs;
     try { qs = new URLSearchParams(location.search); } catch (e) { return false; }
-    var points = qs.getAll('point');
-    if (!points.length) return false;
+    var rawPoints = qs.getAll('point');
+    if (!rawPoints.length) return false;
     var names = qs.getAll('name');
-    var added = [];
-    points.forEach(function (pstr, i) {
+    var pointDefs = [];
+    rawPoints.forEach(function (pstr, i) {
         var parts = String(pstr).split(',');
         var lng = parseFloat(parts[0]), lat = parseFloat(parts[1]);
         if (!isFinite(lng) || !isFinite(lat) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return;
-        added.push(addCompany(new AMap.LngLat(lng, lat), names[i] || nextDefaultOriginName(), true));
+        pointDefs.push({ lng: lng, lat: lat, name: names[i] || nextDefaultOriginName() });
     });
-    if (!added.length) return false;
-    if (qs.get('run') === '1') {
-        var mode = qs.get('mode') || 'SUBWAY,BUS';
-        if (!MODE_LABEL[mode]) mode = 'SUBWAY,BUS';
-        var minutes = parseInt(qs.get('min') || '30', 10);
-        if (!isFinite(minutes) || minutes < 1) minutes = 30;
-        document.getElementById('mode').value = mode;
-        document.getElementById('minutes').value = minutes;
-        renderMinChips();
-        // 分享链接携带的逐圈设置优先于统一 mode/min。
-        // mode 本身可能含逗号（如 SUBWAY,BUS），不能按位置取字段：从尾部倒推固定字段，
-        // 剩余中间部分拼回 mode，否则会把 BUS 当分钟数、整条圈参数被丢弃后退回当前表单设置。
-        // 旧版链接只有 3 个尾字段（分钟/精确/数据源），新版有 6 个（另有出发桶/时刻/步行上限）。
-        var rawCircles = qs.getAll('circle');
-        var circleParams = rawCircles.map(function (s) {
-            var p = String(s).split(',');
-            var tail = p.length >= 8 ? 6 : 3;
-            if (p.length < tail + 2) return null;
-            var at = p.length - tail;
-            var ci = parseInt(p[0], 10), m = parseInt(p[at], 10);
-            if (!isFinite(ci) || !isFinite(m) || m < 1 || !added[ci]) return null;
-            var md = p.slice(1, at).join(',') || mode;
-            if (!MODE_LABEL[md]) md = mode;
-            var walkMax = tail === 6 ? parseInt(p[p.length - 1], 10) : NaN;
-            var dmToken = p[at + 2] || '';
-            return {
-                company: added[ci], mode: md, minutes: m,
-                precise: p[at + 1] === '1',
-                dataMode: (dmToken === 'p' || dmToken === 'pr') ? 'precise' : 'legacy',
-                departBucket: tail === 6 ? (p[at + 3] || '') : '',
-                departPin: tail === 6 ? (p[at + 4] || '') : '',
-                stationWalkMax: isFinite(walkMax) ? walkMax : 0,
-                reverse: dmToken === 'pr'
-            };
-        }).filter(Boolean);
-        var builds;
-        // 只有完全没带 circle 参数的旧链接才按统一 mode/min 兜底；
-        // 带了参数却全部无效说明链接损坏，不能再静默按当前表单设置建圈
-        if (rawCircles.length) {
-            if (!circleParams.length) { toast('分享链接的等时圈参数无法解析，已只恢复起点'); return true; }
-            if (circleParams.some(function (x) { return x.precise; })) {
-                document.getElementById('preciseChk').checked = true;
-            }
-            builds = circleParams.map(function (x) {
-                return function (done) {
-                    addCircleFrom(x.company.id, x.mode, x.minutes, true, {
-                        precise: x.precise, dataMode: x.dataMode,
-                        departBucket: x.departBucket, departPin: x.departPin,
-                        stationWalkMax: x.stationWalkMax, reverse: x.reverse, onDone: done
-                    });
-                };
-            });
-        } else {
-            builds = added.map(function (comp) {
-                return function (done) { addCircleFrom(comp.id, mode, minutes, true, { reverse: false, onDone: done }); };
-            });
-        }
-        if (!builds.length) return true;
-        /* 分享链接不能打开就烧配额：先让用户确认，再逐圈构建；进度条「取消」升级为取消全部 */
-        if (!confirm('该分享链接包含 ' + builds.length + ' 个等时圈，打开后将逐个重建。\n' +
-            '实时圈/精确圈会消耗高德配额。现在开始吗？')) return true;
-        var dl = { aborted: false, finished: false, idx: 0 };
-        var beforeIds = {};
-        circles.forEach(function (c) { beforeIds[c.id] = true; });
-        var cancelBtn = document.getElementById('progCancel');
-        var cancelText = cancelBtn.textContent;
-        cancelBtn.textContent = '取消全部';
-        function finishLink(aborted) {
-            if (dl.finished) return;
-            dl.finished = true;
-            cancelBtn.textContent = cancelText;
-            // 取消全部时不要再把用户没算完的方案勾成交集；勾选圈可能同属一个起点，
-            // 所以按待建圈数判断，而不是起点数
-            if (aborted || qs.get('intersect') !== '1' || builds.length < 2) return;
-            var tries = 0;
-            var iv = setInterval(function () {
-                var ready = circles.filter(function (c) {
-                    return !beforeIds[c.id] && c.polygons && c.polygons.length;
-                }).length;
-                if (ready >= builds.length || ++tries > 120) {
-                    clearInterval(iv);
-                    document.getElementById('onlyIntersect').checked = true;
-                    intersectOnly = true;
-                    refreshRegions();
-                }
-            }, 500);
-        }
-        (function loop() {
-            if (dl.aborted || dl.idx >= builds.length) { finishLink(dl.aborted); return; }
-            builds[dl.idx++](function () {
-                if (dl.aborted) { finishLink(true); return; }
-                setTimeout(loop, 200);
-            });
-            // addCircleFrom 刚设置了本圈的取消回调：包一层让「取消」同时取消后续排队圈
-            var bar = progressBar();
-            var prev = bar._onCancel;
-            if (prev && !prev._deepLinkWrapped) {
-                var wrapped = function () { dl.aborted = true; prev(); };
-                wrapped._deepLinkWrapped = true;
-                bar._onCancel = wrapped;
-            }
-        })();
+    if (!pointDefs.length) return false;
+    // run=1 的链接在确认或放弃后清掉查询参数，之后刷新走本地存档恢复
+    function dropDeepLinkQuery() {
+        try { history.replaceState(null, '', location.pathname + location.hash); } catch (e) { /* ignore */ }
     }
+    function addOrigins(skipSave) {
+        return pointDefs.map(function (p) {
+            return addCompany(new AMap.LngLat(p.lng, p.lat), p.name, skipSave);
+        });
+    }
+    if (qs.get('run') !== '1') {
+        addOrigins(true);
+        return true;
+    }
+    var mode = qs.get('mode') || 'SUBWAY,BUS';
+    if (!MODE_LABEL[mode]) mode = 'SUBWAY,BUS';
+    var minutes = parseInt(qs.get('min') || '30', 10);
+    if (!isFinite(minutes) || minutes < 1) minutes = 30;
+    // 分享链接携带的逐圈设置优先于统一 mode/min。
+    // mode 本身可能含逗号（如 SUBWAY,BUS），不能按位置取字段：从尾部倒推固定字段，
+    // 剩余中间部分拼回 mode，否则会把 BUS 当分钟数、整条圈参数被丢弃后退回当前表单设置。
+    // 旧版链接只有 3 个尾字段（分钟/精确/数据源），新版有 6 个（另有出发桶/时刻/步行上限）。
+    var rawCircles = qs.getAll('circle');
+    var circleParams = rawCircles.map(function (s) {
+        var p = String(s).split(',');
+        var tail = p.length >= 8 ? 6 : 3;
+        if (p.length < tail + 2) return null;
+        var at = p.length - tail;
+        var ci = parseInt(p[0], 10), m = parseInt(p[at], 10);
+        if (!isFinite(ci) || !isFinite(m) || m < 1 || !pointDefs[ci]) return null;
+        var md = p.slice(1, at).join(',') || mode;
+        if (!MODE_LABEL[md]) md = mode;
+        var walkMax = tail === 6 ? parseInt(p[p.length - 1], 10) : NaN;
+        var dmToken = p[at + 2] || '';
+        return {
+            companyIndex: ci, mode: md, minutes: m,
+            precise: p[at + 1] === '1',
+            dataMode: (dmToken === 'p' || dmToken === 'pr') ? 'precise' : 'legacy',
+            departBucket: tail === 6 ? (p[at + 3] || '') : '',
+            departPin: tail === 6 ? (p[at + 4] || '') : '',
+            stationWalkMax: isFinite(walkMax) ? walkMax : 0,
+            reverse: dmToken === 'pr'
+        };
+    }).filter(Boolean);
+    // 带了 circle 参数却全部无效说明链接损坏：不改当前方案，回落本地存档恢复
+    if (rawCircles.length && !circleParams.length) {
+        dropDeepLinkQuery();
+        toast('分享链接的等时圈参数无法解析，已保留本地方案');
+        return false;
+    }
+    var buildCount = rawCircles.length ? circleParams.length : pointDefs.length;
+    if (!buildCount) return false;
+    /* 分享链接不能打开就烧配额：先让用户确认，确认前不改动当前方案与表单；
+     * 取消时返回 false，由调用方 restoreState() 恢复本地存档。 */
+    if (!confirm('该分享链接包含 ' + buildCount + ' 个等时圈，打开后将逐个重建。\n' +
+        '实时圈/精确圈会消耗高德配额。现在开始吗？')) {
+        dropDeepLinkQuery();
+        return false;
+    }
+    /* 确认后深链接参数已完成使命：清掉地址栏参数，之后刷新走本地存档恢复，
+     * 不再重复弹窗或重复消耗额度；构建结果按正常路径写入本地存档。 */
+    dropDeepLinkQuery();
+    document.getElementById('mode').value = mode;
+    document.getElementById('minutes').value = minutes;
+    renderMinChips();
+    if (circleParams.some(function (x) { return x.precise; })) {
+        document.getElementById('preciseChk').checked = true;
+    }
+    var added = addOrigins(false);
+    var builds;
+    if (rawCircles.length) {
+        builds = circleParams.map(function (x) {
+            var comp = added[x.companyIndex];
+            return function (done) {
+                addCircleFrom(comp.id, x.mode, x.minutes, false, {
+                    precise: x.precise, dataMode: x.dataMode,
+                    departBucket: x.departBucket, departPin: x.departPin,
+                    stationWalkMax: x.stationWalkMax, reverse: x.reverse, onDone: done
+                });
+            };
+        });
+    } else {
+        builds = added.map(function (comp) {
+            return function (done) { addCircleFrom(comp.id, mode, minutes, false, { reverse: false, onDone: done }); };
+        });
+    }
+    var dl = { aborted: false, finished: false, idx: 0 };
+    var beforeIds = {};
+    circles.forEach(function (c) { beforeIds[c.id] = true; });
+    var cancelBtn = document.getElementById('progCancel');
+    var cancelText = cancelBtn.textContent;
+    cancelBtn.textContent = '取消全部';
+    function finishLink(aborted) {
+        if (dl.finished) return;
+        dl.finished = true;
+        cancelBtn.textContent = cancelText;
+        // 取消全部时不要再把用户没算完的方案勾成交集；勾选圈可能同属一个起点，
+        // 所以按待建圈数判断，而不是起点数
+        if (aborted || qs.get('intersect') !== '1' || builds.length < 2) return;
+        var tries = 0;
+        var iv = setInterval(function () {
+            var ready = circles.filter(function (c) {
+                return !beforeIds[c.id] && c.polygons && c.polygons.length;
+            }).length;
+            if (ready >= builds.length || ++tries > 120) {
+                clearInterval(iv);
+                document.getElementById('onlyIntersect').checked = true;
+                intersectOnly = true;
+                saveState();
+                refreshRegions();
+            }
+        }, 500);
+    }
+    (function loop() {
+        if (dl.aborted || dl.idx >= builds.length) { finishLink(dl.aborted); return; }
+        builds[dl.idx++](function () {
+            if (dl.aborted) { finishLink(true); return; }
+            setTimeout(loop, 200);
+        });
+        // addCircleFrom 刚设置了本圈的取消回调：包一层让「取消」同时取消后续排队圈
+        var bar = progressBar();
+        var prev = bar._onCancel;
+        if (prev && !prev._deepLinkWrapped) {
+            var wrapped = function () { dl.aborted = true; prev(); };
+            wrapped._deepLinkWrapped = true;
+            bar._onCancel = wrapped;
+        }
+    })();
     return true;
 }
 
